@@ -1,9 +1,13 @@
-/* MRS-7 P5F-C7B-S2. One-game, explicitly authorized, read-only readiness probe.
+/* MRS-7 P5F-C7B-S3. One-game, explicitly authorized, read-only readiness probe.
  * This is NOT a prospective prediction, model execution or scientific artifact.
  * No filesystem writes. Module imports must be inert.
- * NOTE: The existing MLBStatsApiClient contains automatic retries and a
- * Promise.race timeout which does not abort underlying network fetches.
- * These limits are not hard request count or transport timeout guarantees.
+ *
+ * S3 hardening: the authorized CLI path (runAuthorizedCli) installs a
+ * hard-bounded read-only HTTP transport (ReadonlyHttpBoundary) that enforces
+ * GET-only, HTTPS-only, host/path restriction, true AbortController
+ * cancellation, a finite request budget, and non-retryable error semantics.
+ * The shared MLBStatsApiClient retains its own behavior for unrelated
+ * consumers; only the CLI probe path is wrapped.
  */
 import type { MLBScheduleResult } from '@/lib/research-data/types';
 import {
@@ -12,6 +16,7 @@ import {
   type MLBOperationalLivePreflightTimingInfo,
 } from './mlb-operational-live-readonly-preflight';
 import { pathToFileURL } from 'node:url';
+import { ReadonlyHttpBoundary } from './mlb-operational-readonly-http-boundary';
 
 export type MLBReadOnlyProbeConfig = Readonly<{
   date: string;
@@ -165,38 +170,70 @@ function isDirectExecution(moduleUrl: string, argvEntry: string | undefined): bo
 
 const USAGE = 'Usage: mlb-operational-live-readonly-probe.ts --date YYYY-MM-DD --game-pk INTEGER --allow-live-readonly (requires MRS_LIVE_READONLY_PROBE_ACK=YES)';
 
-async function runAuthorizedCli(config: MLBReadOnlyProbeConfig): Promise<void> {
-  // Only reach dynamic provider import after all two explicit authorization gates.
-  // The locked existing client is GET-only, but its retry / non-aborting timeout
-  // behavior remains a known limitation subject to review before live execution.
-  const [{ MLBResearchDataAdapter }, { MLBStatsApiClient }] = await Promise.all([
-    import('@/lib/research-data/mlb/provider'),
-    import('@/lib/research-data/mlb/stats-api-client'),
-  ]);
-  const client = new MLBStatsApiClient({
-    baseUrl: 'https://statsapi.mlb.com/api/v1', quiet: true, timeoutMs: 20000,
-  });
-  const provider = new MLBResearchDataAdapter({ client });
-  const result = await runMLBOperationalLiveReadonlyProbe(config, provider, () => new Date());
-  // Sanitize even S1 rejection messages: research acquisition errors may
-  // otherwise contain an endpoint, credentials or raw provider content.
-  const sanitizedReasons = result.reasons?.map((reason) => {
-    if (/^(GAME_PK_NOT_FOUND|AMBIGUOUS_GAME_PK|OFFICIAL_DATE_MISMATCH|READ_ONLY_PROVIDER_FAILURE|INVALID_S1_RESULT)$/.test(reason)) return reason;
-    if (reason.startsWith('Schedule status')) return 'NOT_UPCOMING';
-    if (reason.startsWith('Research snapshot acquisition failed')) return 'RESEARCH_ACQUISITION_FAILED';
-    if (reason.startsWith('Canonical snapshot bridge rejected')) return 'CANONICAL_REJECTED';
-    if (reason.startsWith('Feature vector extraction rejected')) return 'FEATURE_EXTRACTION_REJECTED';
-    if (reason.includes('time') || reason.includes('cutoff') || reason.includes('provenance')) return 'TIMING_OR_PROVENANCE_REJECTED';
-    return 'S1_READINESS_REJECTED';
-  });
-  const summary = {
-    date: result.date, gamePk: result.gamePk, status: result.status,
-    scheduleStatus: result.scheduleStatus, timing: result.timing,
-    featureCount: result.featureCount, provenanceCount: result.provenanceCount,
-    reasons: sanitizedReasons ? [...new Set(sanitizedReasons)] : undefined,
-  };
-  process.stdout.write(`${JSON.stringify(summary)}\n`);
-  if (result.status !== 'READY') process.exitCode = 1;
+export async function runAuthorizedCli(config: MLBReadOnlyProbeConfig): Promise<void> {
+  // Direct callers must supply the genuine command line and environment gates.
+  // This check precedes the creation of the HTTP boundary and provider.
+  const authorized = parseMLBReadOnlyProbeCli(
+    process.argv.slice(2), process.env.MRS_LIVE_READONLY_PROBE_ACK,
+  );
+  if (!authorized.ok || authorized.config.date !== config.date ||
+      authorized.config.gamePk !== config.gamePk ||
+      authorized.config.allowLiveReadonly !== config.allowLiveReadonly ||
+      authorized.config.environmentAcknowledgement !== config.environmentAcknowledgement) {
+    throw new Error('LIVE_READONLY_PROBE_NOT_AUTHORIZED');
+  }
+  /* S3 hardening: install the hard-bounded read-only HTTP transport.
+   * The shared MLB client calls the global fetch() directly with automatic
+   * retries and a Promise.race-only timeout. The boundary replaces
+   * globalThis.fetch with a transport that enforces GET-only, HTTPS-only,
+   * host/path restriction, true AbortController cancellation, a finite
+   * request budget, and non-retryable error semantics.
+   * The boundary is installed only here (not in runMLBOperationalLiveReadonlyProbe,
+   * which accepts an injected provider and never touches the network). */
+  const boundary = new ReadonlyHttpBoundary();
+  boundary.install();
+  try {
+    const [{ MLBResearchDataAdapter }, { MLBStatsApiClient }] = await Promise.all([
+      import('@/lib/research-data/mlb/provider'),
+      import('@/lib/research-data/mlb/stats-api-client'),
+    ]);
+    const client = new MLBStatsApiClient({
+      baseUrl: 'https://statsapi.mlb.com/api/v1', quiet: true, timeoutMs: 20000,
+    });
+    const provider = new MLBResearchDataAdapter({ client });
+    const result = await runMLBOperationalLiveReadonlyProbe(config, provider, () => new Date());
+    // Optional provider requests may fail yet produce a fallback research snapshot.
+    // No HTTP boundary failure can ever be represented as READY.
+    if (boundary.isFailed()) {
+      process.stdout.write(`${JSON.stringify({
+        date: config.date, gamePk: config.gamePk,
+        status: 'PROVIDER_ERROR', reasons: ['READ_ONLY_PROVIDER_FAILURE'],
+      })}\n`);
+      process.exitCode = 1;
+      return;
+    }
+    // Sanitize even S1 rejection messages: research acquisition errors may
+    // otherwise contain an endpoint, credentials or raw provider content.
+    const sanitizedReasons = result.reasons?.map((reason) => {
+      if (/^(GAME_PK_NOT_FOUND|AMBIGUOUS_GAME_PK|OFFICIAL_DATE_MISMATCH|READ_ONLY_PROVIDER_FAILURE|INVALID_S1_RESULT)$/.test(reason)) return reason;
+      if (reason.startsWith('Schedule status')) return 'NOT_UPCOMING';
+      if (reason.startsWith('Research snapshot acquisition failed')) return 'RESEARCH_ACQUISITION_FAILED';
+      if (reason.startsWith('Canonical snapshot bridge rejected')) return 'CANONICAL_REJECTED';
+      if (reason.startsWith('Feature vector extraction rejected')) return 'FEATURE_EXTRACTION_REJECTED';
+      if (reason.includes('time') || reason.includes('cutoff') || reason.includes('provenance')) return 'TIMING_OR_PROVENANCE_REJECTED';
+      return 'S1_READINESS_REJECTED';
+    });
+    const summary = {
+      date: result.date, gamePk: result.gamePk, status: result.status,
+      scheduleStatus: result.scheduleStatus, timing: result.timing,
+      featureCount: result.featureCount, provenanceCount: result.provenanceCount,
+      reasons: sanitizedReasons ? [...new Set(sanitizedReasons)] : undefined,
+    };
+    process.stdout.write(`${JSON.stringify(summary)}\n`);
+    if (result.status !== 'READY') process.exitCode = 1;
+  } finally {
+    boundary.restore();
+  }
 }
 
 if (isDirectExecution(import.meta.url, process.argv[1])) {
