@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { CompletedHistoricalTeamGame } from '@/lib/backtesting/mlb/live-history/types';
+import * as historicalAggregator from '@/lib/backtesting/mlb/live-history/team-aggregator';
 import { aggregateTeamHistory } from '@/lib/backtesting/mlb/live-history/team-aggregator';
 import {
   aggregateMLBOperationalTeamHistoryV1,
@@ -1120,5 +1121,26 @@ describe('MLB operational team history aggregation adapter - prospective schedul
     expect(exclusionFor(result, 1002)?.reason).toBe(
       'MISSING_REQUIRED_OUTCOME_OBSERVATION',
     );
+  });
+
+  it('blocks both the result and the scoped ledger on an unexplained aggregator sample mismatch', () => {
+    const game = priorGame({ gamePk: 1001, day: '2026-07-10', homeScore: 5, awayScore: 3 });
+    const baseline = run(baseCollection([game]), R_ONLY);
+    expect(baseline.aggregate?.sampleSize).toBe(1);
+    if (baseline.aggregate === null) throw new Error('Expected an aggregate for the valid control fixture.');
+    const delegated = vi.spyOn(historicalAggregator, 'aggregateTeamHistory')
+      .mockReturnValueOnce({ ...baseline.aggregate, sampleSize: 0 });
+    try {
+      const result = run(baseCollection([game]), R_ONLY);
+      expect(delegated).toHaveBeenCalledTimes(1);
+      expect(result.aggregationStatus).toBe('BLOCKED');
+      expect(result.populationReconciliation.scopedStatus).toBe('BLOCKED');
+      expect(result.populationReconciliation.validatorReconciliationStatus).toBe('INTERNALLY_RECONCILED');
+      expect(result.aggregate).toBeNull();
+      expect(result.includedGameIds).toEqual([]);
+      expect(blockedCodes(result)).toContain('AGGREGATOR_POPULATION_MISMATCH');
+    } finally {
+      delegated.mockRestore();
+    }
   });
 });

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { aggregateMLBOperationalTeamHistoryV1 } from '@/prediction/mlb/mlb-operational-team-history-aggregation-v1';
 import {
   MLBOperationalTeamGameEvidenceV1,
   MLB_OPERATIONAL_TEAM_GAME_EVIDENCE_V1,
@@ -14,6 +15,34 @@ const AWAY = 111;
 const TARGET_GAME_PK = 900;
 const CUTOFF = new Date('2026-07-16T09:00:00Z');
 const TARGET_START = new Date('2026-07-20T17:00:00Z');
+
+describe('full validator versus scoped historical exclusion', () => {
+  it.each(['CANCELLED', 'POSTPONED'])('keeps a prior %s outcome required in the full validator', (status) => {
+    for (const acquisitionMode of ['GENUINE_PROSPECTIVE', 'HISTORICAL_RECONSTRUCTION'] as const) {
+      const collection = baseCollection({
+        acquisitionMode,
+        schedule: [priorGame({ status }), targetEntry()],
+        outcomes: [],
+      });
+      const full = validateMLBOperationalTeamGameCollectionV1(collection);
+      expect(full.reconciliationStatus).toBe('MISSING_REQUIRED_OBSERVATIONS');
+      expect(full.missingRequiredOutcomeGameIds).toEqual([1001]);
+      expect(full.teamSideIdentity.fullyVerified).toBe(false);
+      expect(codes(full, 'WARNING')).toContain('MISSING_REQUIRED_OUTCOME_OBSERVATION');
+      const scoped = aggregateMLBOperationalTeamHistoryV1({ collection, gameTypePolicy: 'REGULAR_SEASON_ONLY_EXPERIMENT' });
+      expect(scoped.validatorDiagnostics).toEqual(full.diagnostics);
+      expect(scoped.reconciliation.status).toBe(full.reconciliationStatus);
+      expect(scoped.reconciliation.teamSideIdentityFullyVerified).toBe(false);
+      if (acquisitionMode === 'HISTORICAL_RECONSTRUCTION') {
+        expect(scoped.aggregationStatus).toBe('COMPUTED_WITHOUT_ELIGIBLE_GAMES');
+        expect(scoped.excludedGameIds).toContainEqual({ gamePk: 1001, reason: 'HISTORICALLY_EXCLUDED_NON_FINAL_STATUS' });
+      } else {
+        expect(scoped.aggregationStatus).toBe('BLOCKED');
+        expect(scoped.aggregate).toBeNull();
+      }
+    }
+  });
+});
 
 /**
  * Test-only shape override. The validator must validate every field at runtime

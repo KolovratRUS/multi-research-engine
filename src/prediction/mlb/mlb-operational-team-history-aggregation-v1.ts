@@ -72,6 +72,7 @@ import {
   type MLBOperationalTeamGameCollectionInputV1,
   type MLBOperationalTeamGameCollectionResultV1,
   type MLBOperationalTeamGameDiagnosticCode,
+  type MLBOperationalTeamGameDiagnostic,
   type MLBOperationalTeamGameEvidenceRecordV1,
   type MLBOperationalTeamGameReconciliationStatus,
 } from './mlb-operational-team-game-evidence-v1';
@@ -103,18 +104,21 @@ export type MLBOperationalTeamHistoryAggregationV1 = Readonly<{
  */
 export type MLBOperationalTeamHistoryGameTypePolicyV1 =
   | 'REGULAR_SEASON_ONLY_EXPERIMENT'
-  | 'REGULAR_AND_SPRING_EXPERIMENT';
+  | 'REGULAR_AND_SPRING_EXPERIMENT'
+  | 'UNRESTRICTED_HISTORICAL_EXPERIMENT';
 
 export const MLB_OPERATIONAL_TEAM_HISTORY_GAME_TYPE_POLICIES_V1 = Object.freeze([
   'REGULAR_SEASON_ONLY_EXPERIMENT',
   'REGULAR_AND_SPRING_EXPERIMENT',
+  'UNRESTRICTED_HISTORICAL_EXPERIMENT',
 ] as const);
 
 const POLICY_GAME_TYPES: Readonly<
-  Record<MLBOperationalTeamHistoryGameTypePolicyV1, readonly string[]>
+  Record<MLBOperationalTeamHistoryGameTypePolicyV1, readonly string[] | null>
 > = Object.freeze({
   REGULAR_SEASON_ONLY_EXPERIMENT: Object.freeze(['R']),
   REGULAR_AND_SPRING_EXPERIMENT: Object.freeze(['R', 'S']),
+  UNRESTRICTED_HISTORICAL_EXPERIMENT: null,
 });
 
 export function isSupportedGameTypePolicy(
@@ -122,8 +126,30 @@ export function isSupportedGameTypePolicy(
 ): value is MLBOperationalTeamHistoryGameTypePolicyV1 {
   return (
     value === 'REGULAR_SEASON_ONLY_EXPERIMENT' ||
-    value === 'REGULAR_AND_SPRING_EXPERIMENT'
+    value === 'REGULAR_AND_SPRING_EXPERIMENT' ||
+    value === 'UNRESTRICTED_HISTORICAL_EXPERIMENT'
   );
+}
+
+export function isUnrestrictedGameTypePolicy(
+  policy: MLBOperationalTeamHistoryGameTypePolicyV1,
+): boolean {
+  return policy === 'UNRESTRICTED_HISTORICAL_EXPERIMENT';
+}
+
+function includedGameTypesForPolicy(
+  policy: MLBOperationalTeamHistoryGameTypePolicyV1,
+): readonly string[] | null {
+  return POLICY_GAME_TYPES[policy];
+}
+
+function isGameTypeIncluded(
+  policy: MLBOperationalTeamHistoryGameTypePolicyV1,
+  rawGameType: string | null,
+): boolean {
+  if (rawGameType === null) return false;
+  const included = includedGameTypesForPolicy(policy);
+  return included === null || included.includes(rawGameType);
 }
 
 export type MLBOperationalTeamHistoryAggregationStatusV1 =
@@ -151,11 +177,64 @@ export type MLBOperationalTeamHistoryExclusionReasonV1 =
   | 'UNRESOLVED_TEMPORAL_EVIDENCE'
   | 'POST_CUTOFF_PROSPECTIVE_OBSERVATION'
   | 'TIED_SCORE_EXCLUDED_BY_EXISTING_AGGREGATOR'
-  | 'UNSUPPORTED_COMPLETION_SOURCE';
+  | 'UNSUPPORTED_COMPLETION_SOURCE'
+  | 'HISTORICALLY_EXCLUDED_NON_FINAL_STATUS'
+  | 'CONFLICTING_DUPLICATE_GAME_IDENTITY'
+  | 'DUPLICATE_GAME_PK_UNRESOLVED_PROVIDER_ORDER'
+  | 'UNEXPECTED_OUTCOME_OBSERVATION'
+  | 'UNRESOLVED_POPULATION_MEMBERSHIP'
+  | 'DUPLICATE_OUTCOME_GAME_ID';
 
 export interface MLBOperationalTeamHistoryExclusionV1 {
   readonly gamePk: number;
   readonly reason: MLBOperationalTeamHistoryExclusionReasonV1;
+}
+
+export type MLBOperationalTeamHistoryPopulationClassificationV1 =
+  | 'VALIDATED_CANDIDATE'
+  | 'POSITIVE_EXCLUSION'
+  | 'UNRESOLVED_EVIDENCE_DEFECT'
+  | 'AGGREGATOR_EXCLUDED';
+
+export interface MLBOperationalTeamHistoryPopulationObservationV1 {
+  /** Null when the raw observation has no valid identity. */
+  readonly gamePk: number | null;
+  readonly observations: readonly {
+    readonly kind: 'SCHEDULE' | 'OUTCOME';
+    /** Index in the original input array named by kind. */
+    readonly index: number;
+    readonly role: 'RETAINED' | 'UNRESOLVED';
+    readonly classification: MLBOperationalTeamHistoryPopulationClassificationV1;
+    readonly reason: string | null;
+  }[];
+  readonly retainedScheduleObservationIndex: number | null;
+  readonly retainedOutcomeObservationIndex: number | null;
+  readonly classification: MLBOperationalTeamHistoryPopulationClassificationV1;
+  readonly reason: string | null;
+  readonly retainedForAggregation: boolean;
+  readonly validatorDiagnosticCodes: readonly string[];
+  readonly rescheduledFromGamePk: number | null;
+  readonly doubleHeader: string | null;
+  readonly gameNumber: number | null;
+}
+
+export interface MLBOperationalTeamHistoryPopulationReconciliationV1 {
+  readonly validatorReconciliationStatus:
+    | MLBOperationalTeamGameReconciliationStatus
+    | null;
+  readonly scopedStatus: 'RECONCILED' | 'BLOCKED' | 'NO_RELEVANT_EVIDENCE';
+  readonly rawObservationCount: number;
+  readonly rawScheduleObservationCount: number;
+  readonly rawOutcomeObservationCount: number;
+  readonly uniqueGameCount: number;
+  readonly duplicateObservationCount: number;
+  readonly unaccountedObservationCount: number;
+  readonly validatedCandidateCount: number;
+  readonly positivelyEstablishedExclusionCount: number;
+  readonly unresolvedEvidenceDefectCount: number;
+  readonly duplicateRepresentationCount: number;
+  readonly aggregatorExcludedCount: number;
+  readonly observations: readonly MLBOperationalTeamHistoryPopulationObservationV1[];
 }
 
 export type MLBOperationalTeamHistoryBlockCodeV1 =
@@ -163,12 +242,15 @@ export type MLBOperationalTeamHistoryBlockCodeV1 =
   | 'INVALID_COLLECTION_INPUT'
   | 'EMPTY_COLLECTION_DOES_NOT_PROVE_COMPLETE_EMPTY_SEASON'
   | 'NO_RELEVANT_TEAM_EVIDENCE'
+  | 'UNRESTRICTED_HISTORICAL_POLICY_NOT_AUTHORIZED_IN_PROSPECTIVE_MODE'
   | 'RECONCILIATION_NOT_INTERNAL'
   | 'MISSING_REQUIRED_OBSERVATION_POPULATION'
   | 'INCOMPLETE_REQUIRED_OUTCOME_POPULATION'
   | 'TEAM_SIDE_IDENTITY_NOT_FULLY_VERIFIED'
   | 'TARGET_IDENTITY_NOT_RESOLVED'
   | 'DUPLICATE_OR_CONFLICTING_GAME_IDS'
+  | 'CONFLICTING_DUPLICATE_GAME_IDENTITY'
+  | 'DUPLICATE_GAME_PK_UNRESOLVED_PROVIDER_ORDER'
   | 'MISSING_SOURCE_SEASON'
   | 'CONFLICTING_SOURCE_SEASON'
   | 'STRUCTURAL_ERROR_IN_REQUIRED_EVIDENCE'
@@ -238,10 +320,13 @@ export interface MLBOperationalTeamHistoryAggregationResultV1 {
   readonly context: MLBOperationalTeamHistoryContextV1 | null;
   readonly gameTypePolicy: Readonly<{
     readonly policy: MLBOperationalTeamHistoryGameTypePolicyV1 | null;
-    readonly includedGameTypes: readonly string[];
+    readonly inclusionMode: 'FIXED_WHITELIST' | 'ALL_NON_NULL_PROVIDER_GAME_TYPES';
+    readonly includedGameTypes: readonly string[] | null;
     readonly selectionStatus: 'EXPERIMENTAL_DIAGNOSTIC_ONLY' | 'NOT_SELECTED';
     readonly scientificStatus: 'UNRESOLVED';
   }>;
+  readonly populationReconciliation: MLBOperationalTeamHistoryPopulationReconciliationV1;
+  readonly validatorDiagnostics: readonly MLBOperationalTeamGameDiagnostic[];
   readonly evidenceAcquisitionMode: MLBOperationalEvidenceMode | null;
   readonly historicalAvailabilityDemonstrated: false;
   readonly reconciliation: Readonly<{
@@ -364,6 +449,8 @@ function exclusionForBlockCode(
       return 'MISSING_SCHEDULED_START';
     case 'MISSING_INNINGS_EVIDENCE':
       return 'MISSING_INNINGS_EVIDENCE';
+    case 'COMPLETION_SOURCE_NOT_LAST_COMPLETED_PLAY_END':
+      return 'UNSUPPORTED_COMPLETION_SOURCE';
     default:
       return 'UNRESOLVED_POTENTIALLY_RELEVANT_GAME';
   }
@@ -444,43 +531,6 @@ function blockReason(
   return Object.freeze({ code, message, validatorCode, gamePk });
 }
 
-function toAggregatableCandidate(
-  record: MLBOperationalTeamGameEvidenceRecordV1,
-  completedAtSource: HistoricalCompletionTimeSource,
-): AggregatableCandidate | null {
-  const scheduledStartEpochMs = record.scheduledStartEpochMs;
-  const completedAtEpochMs = record.completedAtEpochMs;
-  const runsScored = record.intendedTeamRunsScored;
-  const runsAllowed = record.intendedTeamRunsAllowed;
-  const innings = record.innings;
-  const homeTeamId = record.homeTeamId;
-  const awayTeamId = record.awayTeamId;
-
-  if (
-    scheduledStartEpochMs === null ||
-    completedAtEpochMs === null ||
-    runsScored === null ||
-    runsAllowed === null ||
-    innings === null ||
-    homeTeamId === null ||
-    awayTeamId === null
-  ) {
-    return null;
-  }
-
-  return {
-    gamePk: record.gamePk,
-    scheduledStartEpochMs,
-    completedAtEpochMs,
-    completedAtSource,
-    intendedTeamRunsScored: runsScored,
-    intendedTeamRunsAllowed: runsAllowed,
-    innings,
-    homeTeamId,
-    awayTeamId,
-  };
-}
-
 function toCompletedHistoricalTeamGame(
   candidate: AggregatableCandidate,
   intendedTeamId: number,
@@ -501,245 +551,496 @@ function toCompletedHistoricalTeamGame(
   };
 }
 
-interface ClassificationOutcome {
+const HARD_BLOCK_DIAGNOSTIC_CODES: ReadonlySet<string> =
+  new Set<string>([
+    ...STRUCTURAL_BLOCK_DIAGNOSTIC_CODES,
+    'MISSING_SOURCE_SEASON',
+    'CONFLICTING_SOURCE_SEASON',
+    'OUTCOME_TEAM_IDS_PARTIAL',
+    'OUTCOME_TEAM_IDS_UNKNOWN',
+    'SUSPENDED_GAME_UNCERTAIN_COMPLETION',
+    'UNRESOLVED_POTENTIALLY_RELEVANT_GAME',
+    'TARGET_SCHEDULED_START_MISMATCH',
+    'INVALID_SCHEDULE_PROVIDER_SEQUENCE',
+    'INVALID_SCHEDULE_DOUBLE_HEADER',
+    'INVALID_SCHEDULE_GAME_NUMBER',
+    'INVALID_SCHEDULE_RESCHEDULED_FROM_GAME_PK',
+  ]);
+
+const HARD_DIAGNOSTIC_PRIORITY: readonly MLBOperationalTeamGameDiagnosticCode[] = [
+  'NON_FINAL_STATUS_WITH_COMPLETION',
+  'CONTRADICTORY_SCHEDULE_OUTCOME_STATUS',
+  'MISSING_FINAL_SCORES',
+  'MISSING_FINAL_COMPLETION',
+  'INVALID_OUTCOME_SCORE',
+  'IDENTITY_MISMATCH_HOME_TEAM',
+  'IDENTITY_MISMATCH_AWAY_TEAM',
+  'OUTCOME_TEAM_IDS_PARTIAL',
+  'OUTCOME_TEAM_IDS_UNKNOWN',
+  'CONFLICTING_SOURCE_SEASON',
+  'MISSING_SOURCE_SEASON',
+  'DUPLICATE_SCHEDULE_GAME_ID',
+  'DUPLICATE_OUTCOME_GAME_ID',
+  'DUPLICATE_TARGET_GAME',
+  'TARGET_IDENTITY_MISMATCH_HOME_TEAM',
+  'TARGET_IDENTITY_MISMATCH_AWAY_TEAM',
+  'TARGET_SCHEDULED_START_MISMATCH',
+  'SUSPENDED_GAME_UNCERTAIN_COMPLETION',
+  'UNRESOLVED_POTENTIALLY_RELEVANT_GAME',
+  'INVALID_SCHEDULE_PROVIDER_SEQUENCE',
+  'INVALID_SCHEDULE_DOUBLE_HEADER',
+  'INVALID_SCHEDULE_GAME_NUMBER',
+  'INVALID_SCHEDULE_RESCHEDULED_FROM_GAME_PK',
+];
+
+function findHardDiagnostic(diagnostics: readonly MLBOperationalTeamGameDiagnostic[]): MLBOperationalTeamGameDiagnostic | null {
+  for (const code of HARD_DIAGNOSTIC_PRIORITY) {
+    const found = diagnostics.find((diagnostic) => diagnostic.code === code);
+    if (found !== undefined) return found;
+  }
+  return diagnostics.find((diagnostic) => diagnostic.severity === 'ERROR' || HARD_BLOCK_DIAGNOSTIC_CODES.has(diagnostic.code)) ?? null;
+}
+
+type ObservationKind = 'SCHEDULE' | 'OUTCOME';
+
+interface PopulationGroup {
+  readonly gamePk: number | null;
+  readonly scheduleIndexes: number[];
+  readonly outcomeIndexes: number[];
+}
+
+function buildPopulationGroups(collection: Record<string, unknown>): readonly PopulationGroup[] {
+  const byPk = new Map<number, PopulationGroup>();
+  const malformed: PopulationGroup[] = [];
+  function add(raw: unknown, kind: ObservationKind): void {
+    if (!Array.isArray(raw)) return;
+    const entries: readonly unknown[] = raw;
+    for (let index = 0; index < entries.length; index += 1) {
+      const entry = entries[index];
+      const pk = isPlainObject(entry) ? entry.gamePk : null;
+      const gamePk = typeof pk === 'number' && Number.isSafeInteger(pk) && pk > 0 ? pk : null;
+      const group = (gamePk === null ? undefined : byPk.get(gamePk)) ?? {
+        gamePk, scheduleIndexes: [], outcomeIndexes: [],
+      };
+      if (gamePk === null) malformed.push(group);
+      else byPk.set(gamePk, group);
+      (kind === 'SCHEDULE' ? group.scheduleIndexes : group.outcomeIndexes).push(index);
+    }
+  }
+  add(collection.schedule, 'SCHEDULE');
+  add(collection.outcomes, 'OUTCOME');
+  return [...Array.from(byPk.entries()).sort(([a], [b]) => a - b).map(([, group]) => group), ...malformed];
+}
+
+interface RetainedGameClassification {
+  readonly classification: MLBOperationalTeamHistoryPopulationClassificationV1;
+  readonly reason: string | null;
+  readonly candidate: AggregatableCandidate | null;
+  readonly exclusion: MLBOperationalTeamHistoryExclusionV1 | null;
+  readonly block: MLBOperationalTeamHistoryBlockReasonV1 | null;
+}
+
+function classifyRetainedGame(parameters: {
+  readonly record: MLBOperationalTeamGameEvidenceRecordV1;
+  readonly policy: MLBOperationalTeamHistoryGameTypePolicyV1;
+  readonly cutoffEpochMs: number;
+  readonly acquisitionMode: MLBOperationalEvidenceMode;
+  readonly intendedTeamId: number;
+  readonly diagnostics: readonly MLBOperationalTeamGameDiagnostic[];
+  readonly requiredOutcomeMissing: boolean;
+  readonly outcomeStatus: unknown;
+}): RetainedGameClassification {
+  const {
+    record,
+    policy,
+    cutoffEpochMs,
+    acquisitionMode,
+    intendedTeamId,
+    diagnostics,
+    requiredOutcomeMissing,
+    outcomeStatus,
+  } = parameters;
+
+  const positive = (
+    reason: MLBOperationalTeamHistoryExclusionReasonV1,
+  ): RetainedGameClassification => ({
+    classification: 'POSITIVE_EXCLUSION',
+    reason,
+    candidate: null,
+    exclusion: { gamePk: record.gamePk, reason },
+    block: null,
+  });
+
+  const unresolved = (
+    ledgerReason: string,
+    blockCode: MLBOperationalTeamHistoryBlockCodeV1,
+    message: string,
+    validatorCode: MLBOperationalTeamGameDiagnosticCode | null = null,
+  ): RetainedGameClassification => ({
+    classification: 'UNRESOLVED_EVIDENCE_DEFECT',
+    reason: ledgerReason,
+    candidate: null,
+    exclusion: {
+      gamePk: record.gamePk,
+      reason: exclusionForBlockCode(blockCode),
+    },
+    block: blockReason(blockCode, message, validatorCode, record.gamePk),
+  });
+
+  const hard = findHardDiagnostic(diagnostics);
+  if (hard !== null) {
+    const mapped =
+      BLOCK_CODE_BY_DIAGNOSTIC[hard.code] ??
+      'STRUCTURAL_ERROR_IN_REQUIRED_EVIDENCE';
+    return unresolved(hard.code, mapped, hard.message, hard.code);
+  }
+
+  const historical = acquisitionMode === 'HISTORICAL_RECONSTRUCTION';
+  const missingOutcome = () => unresolved(
+    'MISSING_REQUIRED_OUTCOME_OBSERVATION', 'MISSING_REQUIRED_OUTCOME_OBSERVATION',
+    `Game ${record.gamePk} has no required outcome observation.`, 'MISSING_REQUIRED_OUTCOME_OBSERVATION',
+  );
+  if (!historical && requiredOutcomeMissing) return missingOutcome();
+
+  const scheduleStatus = record.status;
+  const terminalExclusion = scheduleStatus === 'CANCELLED' || scheduleStatus === 'POSTPONED';
+  if (historical && !record.hasOutcomeObservation &&
+      (requiredOutcomeMissing || terminalExclusion || scheduleStatus === 'FINAL') &&
+      (!record.scheduleSource?.trim() || record.scheduleAcquiredAtEpochMs === null)) {
+    return unresolved('MISSING_SCHEDULE_PROVENANCE', 'STRUCTURAL_ERROR_IN_REQUIRED_EVIDENCE',
+      `Game ${record.gamePk} lacks the schedule provenance needed for an outcome-free historical exclusion.`);
+  }
+  if (record.hasOutcomeObservation && (terminalExclusion || scheduleStatus === 'FINAL') && outcomeStatus !== scheduleStatus) {
+    return unresolved(
+      'CONTRADICTORY_SCHEDULE_OUTCOME_STATUS', 'CONTRADICTORY_SCHEDULE_OUTCOME_STATUS',
+      `Game ${record.gamePk} lacks an outcome status consistent with its declared schedule status.`,
+    );
+  }
+  if (!record.isRelevantToIntendedTeam) {
+    if (
+      record.homeTeamId !== null &&
+      record.awayTeamId !== null &&
+      record.homeTeamId !== intendedTeamId &&
+      record.awayTeamId !== intendedTeamId
+    ) {
+      return positive('NOT_RELEVANT_TO_INTENDED_TEAM');
+    }
+    return unresolved(
+      'UNRESOLVED_POPULATION_MEMBERSHIP',
+      'STRUCTURAL_ERROR_IN_REQUIRED_EVIDENCE',
+      `Game ${record.gamePk} relevance to the intended team is not independently established; it is not silently treated as unrelated.`,
+    );
+  }
+
+  if (record.isTargetGame) {
+    return positive('TARGET_GAME_EXCLUDED_FROM_PRIOR_HISTORY');
+  }
+
+  if (record.rawGameType === null) {
+    return unresolved(
+      'MISSING_RAW_GAME_TYPE',
+      'MISSING_RAW_GAME_TYPE',
+      `Game ${record.gamePk} has no raw gameType; the experimental policy cannot decide inclusion.`,
+    );
+  }
+
+  const scheduledStart = record.scheduledStartEpochMs;
+  if (scheduledStart === null) {
+    return unresolved('MISSING_SCHEDULED_START', 'MISSING_SCHEDULED_START',
+      `Game ${record.gamePk} has no scheduled start; its schedule evidence is incomplete.`);
+  }
+  if (!historical && (record.scheduleAcquiredAtEpochMs === null || record.scheduleAcquiredAtEpochMs > cutoffEpochMs)) {
+    return unresolved('POST_CUTOFF_PROSPECTIVE_OBSERVATION', 'POST_CUTOFF_PROSPECTIVE_OBSERVATION',
+      `Game ${record.gamePk} lacks a schedule observation acquired by the cutoff.`);
+  }
+  const clearlyFuture = (scheduleStatus === 'UPCOMING' || scheduleStatus === 'PRE_GAME') && scheduledStart > cutoffEpochMs;
+  if (!isGameTypeIncluded(policy, record.rawGameType) && (
+    scheduleStatus === 'FINAL' || clearlyFuture || (historical && terminalExclusion)
+  )) {
+    return positive('GAME_TYPE_POLICY_EXCLUSION');
+  }
+
+  if (!record.hasOutcomeObservation) {
+    if (clearlyFuture) return positive('FUTURE_GAME_WITHOUT_OUTCOME');
+    if (historical && terminalExclusion) return positive('HISTORICALLY_EXCLUDED_NON_FINAL_STATUS');
+    const active = scheduleStatus === 'LIVE' || scheduleStatus === 'SUSPENDED' ||
+      scheduleStatus === 'RESUMED' || scheduleStatus === 'IN_PROGRESS';
+    if (scheduleStatus === 'FINAL' || (requiredOutcomeMissing && !active)) {
+      return missingOutcome();
+    }
+    return unresolved('UNRESOLVED_POTENTIALLY_RELEVANT_GAME', 'UNRESOLVED_POTENTIALLY_RELEVANT_GAME',
+      `Game ${record.gamePk} does not have an outcome or a proven exclusion.`);
+  }
+  if (historical && terminalExclusion && record.homeScore === null && record.awayScore === null &&
+      record.completedAtEpochMs === null && record.innings === null) {
+    return positive('HISTORICALLY_EXCLUDED_NON_FINAL_STATUS');
+  }
+  if (scheduleStatus !== 'FINAL') {
+    return unresolved('UNRESOLVED_POTENTIALLY_RELEVANT_GAME', 'UNRESOLVED_POTENTIALLY_RELEVANT_GAME',
+      `Game ${record.gamePk} lacks a confirmed FINAL schedule status.`);
+  }
+
+  if (
+    record.temporalClassification === 'UNDETERMINED' ||
+    record.temporalClassification === 'RECONSTRUCTION_COMPLETION_UNDETERMINED'
+  ) {
+    return unresolved(
+      'UNRESOLVED_TEMPORAL_EVIDENCE',
+      'UNRESOLVED_TEMPORAL_EVIDENCE',
+      `Game ${record.gamePk} has unresolved temporal evidence; its availability and completion are not established.`,
+    );
+  }
+
+  if (record.completedAtSource !== 'LAST_COMPLETED_PLAY_END') {
+    return unresolved(
+      'UNSUPPORTED_COMPLETION_SOURCE',
+      'COMPLETION_SOURCE_NOT_LAST_COMPLETED_PLAY_END',
+      `Game ${record.gamePk} has a completion timestamp but completedAtSource is ${record.completedAtSource === null ? 'null' : JSON.stringify(record.completedAtSource)}; only LAST_COMPLETED_PLAY_END is supported.`,
+    );
+  }
+
+  const completedAt = record.completedAtEpochMs;
+  const runsScored = record.intendedTeamRunsScored;
+  const runsAllowed = record.intendedTeamRunsAllowed;
+  const innings = record.innings;
+  const homeTeamId = record.homeTeamId;
+  const awayTeamId = record.awayTeamId;
+
+  if (completedAt === null) {
+    return unresolved(
+      'MISSING_FINAL_COMPLETION',
+      'MISSING_FINAL_COMPLETION',
+      `Game ${record.gamePk} is a required final outcome but has no completion timestamp; completion is unknown.`,
+      'MISSING_FINAL_COMPLETION',
+    );
+  }
+  if (runsScored === null || runsAllowed === null) {
+    return unresolved(
+      'MISSING_FINAL_SCORES',
+      'MISSING_FINAL_SCORES',
+      `Game ${record.gamePk} is a required final outcome but is missing a score; the missing value stays missing.`,
+      'MISSING_FINAL_SCORES',
+    );
+  }
+  if (innings === null) {
+    return unresolved(
+      'MISSING_INNINGS_EVIDENCE',
+      'MISSING_INNINGS_EVIDENCE',
+      `Game ${record.gamePk} is a required final outcome but has no innings value; extra-inning counts cannot be computed truthfully.`,
+    );
+  }
+  if (homeTeamId === null || awayTeamId === null) {
+    return unresolved(
+      'UNRESOLVED_POPULATION_MEMBERSHIP',
+      'STRUCTURAL_ERROR_IN_REQUIRED_EVIDENCE',
+      `Game ${record.gamePk} has an unresolved team identity; it cannot be placed in the intended team's population.`,
+    );
+  }
+
+  if (acquisitionMode === 'GENUINE_PROSPECTIVE' && !record.preCutoffEvidenceAvailable) {
+    return unresolved(
+      'POST_CUTOFF_PROSPECTIVE_OBSERVATION',
+      'POST_CUTOFF_PROSPECTIVE_OBSERVATION',
+      `Game ${record.gamePk} was not demonstrated available before the cutoff; prospective acquisition after the cutoff is not pre-cutoff evidence.`,
+      'PROSPECTIVE_POST_CUTOFF_ACQUISITION_NOT_PRE_CUTOFF',
+    );
+  }
+
+  if (completedAt >= cutoffEpochMs) {
+    return positive('CUTOFF_NOT_STRICTLY_BEFORE');
+  }
+
+  const candidate: AggregatableCandidate = {
+    gamePk: record.gamePk,
+    scheduledStartEpochMs: scheduledStart,
+    completedAtEpochMs: completedAt,
+    completedAtSource: 'LAST_COMPLETED_PLAY_END',
+    intendedTeamRunsScored: runsScored,
+    intendedTeamRunsAllowed: runsAllowed,
+    innings,
+    homeTeamId,
+    awayTeamId,
+  };
+  return {
+    classification: 'VALIDATED_CANDIDATE',
+    reason: null,
+    candidate,
+    exclusion: null,
+    block: null,
+  };
+}
+
+function makeLedgerEntry(
+  group: PopulationGroup,
+  classification: MLBOperationalTeamHistoryPopulationClassificationV1,
+  reason: string | null,
+  diagnostics: readonly MLBOperationalTeamGameDiagnostic[],
+  record: MLBOperationalTeamGameEvidenceRecordV1 | null = null,
+): MLBOperationalTeamHistoryPopulationObservationV1 {
+  const retained = classification !== 'UNRESOLVED_EVIDENCE_DEFECT';
+  return {
+    gamePk: group.gamePk,
+    observations: [
+      ...group.scheduleIndexes.map((index) => ({ kind: 'SCHEDULE' as const, index })),
+      ...group.outcomeIndexes.map((index) => ({ kind: 'OUTCOME' as const, index })),
+    ].map((reference) => ({ ...reference, role: retained ? 'RETAINED' : 'UNRESOLVED', classification, reason })),
+    retainedScheduleObservationIndex: retained ? group.scheduleIndexes[0] ?? null : null,
+    retainedOutcomeObservationIndex: retained ? group.outcomeIndexes[0] ?? null : null,
+    classification,
+    reason,
+    retainedForAggregation: classification === 'VALIDATED_CANDIDATE',
+    validatorDiagnosticCodes: Array.from(new Set(diagnostics.map(({ code }) => code))).sort(),
+    rescheduledFromGamePk: record?.rescheduledFromGamePk ?? null,
+    doubleHeader: record?.doubleHeader ?? null,
+    gameNumber: record?.gameNumber ?? null,
+  };
+}
+
+interface ReconcilePopulationResult {
+  readonly ledgerEntries: readonly MLBOperationalTeamHistoryPopulationObservationV1[];
   readonly candidates: readonly AggregatableCandidate[];
   readonly exclusions: readonly MLBOperationalTeamHistoryExclusionV1[];
   readonly blocks: readonly MLBOperationalTeamHistoryBlockReasonV1[];
 }
 
-function classifyRecords(
-  records: readonly MLBOperationalTeamGameEvidenceRecordV1[],
-  policy: MLBOperationalTeamHistoryGameTypePolicyV1,
-  cutoffEpochMs: number,
-  acquisitionMode: MLBOperationalEvidenceMode,
-): ClassificationOutcome {
-  const includedGameTypes = POLICY_GAME_TYPES[policy];
+function reconcilePopulation(parameters: {
+  readonly collection: Record<string, unknown>;
+  readonly groups: readonly PopulationGroup[];
+  readonly validation: MLBOperationalTeamGameCollectionResultV1;
+  readonly policy: MLBOperationalTeamHistoryGameTypePolicyV1;
+  readonly cutoffEpochMs: number;
+  readonly acquisitionMode: MLBOperationalEvidenceMode;
+  readonly intendedTeamId: number;
+}): ReconcilePopulationResult {
+  const { collection, validation } = parameters;
+  const schedules: readonly unknown[] = Array.isArray(collection.schedule) ? collection.schedule : [];
+  const outcomes: readonly unknown[] = Array.isArray(collection.outcomes) ? collection.outcomes : [];
+  const diagnosticsByPk = new Map<number, MLBOperationalTeamGameDiagnostic[]>();
+  for (const d of validation.diagnostics) {
+    if (d.gamePk === null) continue;
+    const list = diagnosticsByPk.get(d.gamePk) ?? [];
+    list.push(d);
+    diagnosticsByPk.set(d.gamePk, list);
+  }
+  // Only the group with exactly one raw schedule slot can use a normalized record.
+  const recordsByPk = new Map(validation.records.map((record) => [record.gamePk, record]));
+  const requiredMissing = new Set(validation.missingRequiredOutcomeGameIds);
+  const ledgerEntries: MLBOperationalTeamHistoryPopulationObservationV1[] = [];
   const candidates: AggregatableCandidate[] = [];
   const exclusions: MLBOperationalTeamHistoryExclusionV1[] = [];
   const blocks: MLBOperationalTeamHistoryBlockReasonV1[] = [];
-
-  const addBlock = (
-    code: MLBOperationalTeamHistoryBlockCodeV1,
-    message: string,
-    validatorCode: MLBOperationalTeamGameDiagnosticCode | null,
-    gamePk: number,
-  ): void => {
-    blocks.push(blockReason(code, message, validatorCode, gamePk));
-  };
-
-  const addExclusion = (
-    gamePk: number,
-    reason: MLBOperationalTeamHistoryExclusionReasonV1,
-  ): void => {
-    exclusions.push({ gamePk, reason });
-  };
-
-  for (const record of records) {
-    const blocksBeforeRecord = blocks.length;
-
-    if (!record.isRelevantToIntendedTeam) {
-      addExclusion(record.gamePk, 'NOT_RELEVANT_TO_INTENDED_TEAM');
+  for (const group of parameters.groups) {
+    const { gamePk, scheduleIndexes, outcomeIndexes } = group;
+    const diagnostics = gamePk === null ? [] : diagnosticsByPk.get(gamePk) ?? [];
+    const blockGroup = (
+      reason: string,
+      code: MLBOperationalTeamHistoryBlockCodeV1,
+      message: string,
+      validatorCode: MLBOperationalTeamGameDiagnosticCode | null,
+    ) => {
+      ledgerEntries.push(makeLedgerEntry(group, 'UNRESOLVED_EVIDENCE_DEFECT', reason, diagnostics));
+      blocks.push(blockReason(code, message, validatorCode, gamePk));
+    };
+    if (gamePk === null) {
+      blockGroup('INVALID_OBSERVATION_IDENTITY', 'STRUCTURAL_ERROR_IN_REQUIRED_EVIDENCE',
+        'A raw schedule or outcome slot has no valid gamePk; its original index is preserved.', null);
       continue;
     }
-
-    if (record.isTargetGame) {
-      addExclusion(record.gamePk, 'TARGET_GAME_EXCLUDED_FROM_PRIOR_HISTORY');
-      continue;
-    }
-
-    if (record.rawGameType === null) {
-      addBlock(
-        'MISSING_RAW_GAME_TYPE',
-        `Game ${record.gamePk} has no raw gameType; the experimental policy cannot decide inclusion.`,
-        null,
-        record.gamePk,
-      );
-      addExclusion(record.gamePk, 'MISSING_RAW_GAME_TYPE');
-      continue;
-    }
-
-    if (!includedGameTypes.includes(record.rawGameType)) {
-      addExclusion(record.gamePk, 'GAME_TYPE_POLICY_EXCLUSION');
-      continue;
-    }
-
-    if (!record.hasOutcomeObservation) {
-      const scheduledStartMs = record.scheduledStartEpochMs;
-      const isClearlyFuture =
-        (record.status === 'UPCOMING' || record.status === 'PRE_GAME') &&
-        scheduledStartMs !== null &&
-        scheduledStartMs > cutoffEpochMs;
-      if (isClearlyFuture) {
-        addExclusion(record.gamePk, 'FUTURE_GAME_WITHOUT_OUTCOME');
-      } else {
-        addBlock(
-          'MISSING_REQUIRED_OUTCOME_OBSERVATION',
-          `Game ${record.gamePk} has status ${record.status === null ? 'null' : record.status} and is not a clearly future, unresolved-outcome-free entry, so its missing outcome is not silently excluded.`,
-          'MISSING_REQUIRED_OUTCOME_OBSERVATION',
-          record.gamePk,
+    if (scheduleIndexes.length > 1) {
+      const first = schedules[scheduleIndexes[0]];
+      const conflict = isPlainObject(first) && scheduleIndexes.some((index) => {
+        const row = schedules[index];
+        return isPlainObject(row) && (
+          row.homeTeamId !== first.homeTeamId || row.awayTeamId !== first.awayTeamId ||
+          row.sourceSeason !== first.sourceSeason || row.rawGameType !== first.rawGameType
         );
-        addExclusion(record.gamePk, 'MISSING_REQUIRED_OUTCOME_OBSERVATION');
-      }
+      });
+      const reason = conflict ? 'CONFLICTING_DUPLICATE_GAME_IDENTITY' : 'DUPLICATE_GAME_PK_UNRESOLVED_PROVIDER_ORDER';
+      blockGroup(reason, reason, `Duplicate schedules for gamePk ${gamePk} cannot be resolved without authenticated common-response ordering and consistent identity.`, 'DUPLICATE_SCHEDULE_GAME_ID');
+      exclusions.push({ gamePk, reason });
       continue;
     }
-
-    const runsScored = record.intendedTeamRunsScored;
-    const runsAllowed = record.intendedTeamRunsAllowed;
-    const completedAtMs = record.completedAtEpochMs;
-    const innings = record.innings;
-    const scheduledStartMs = record.scheduledStartEpochMs;
-
-    if (runsScored === null || runsAllowed === null) {
-      addBlock(
-        'MISSING_FINAL_SCORES',
-        `Game ${record.gamePk} is a required final outcome but is missing a score; the missing value stays missing.`,
-        'MISSING_FINAL_SCORES',
-        record.gamePk,
-      );
-      addExclusion(record.gamePk, 'MISSING_FINAL_SCORES');
+    if (outcomeIndexes.length > 1) {
+      blockGroup('DUPLICATE_OUTCOME_GAME_ID', 'DUPLICATE_OR_CONFLICTING_GAME_IDS',
+        `Duplicate outcomes for gamePk ${gamePk} are never resolved.`, 'DUPLICATE_OUTCOME_GAME_ID');
+      exclusions.push({ gamePk, reason: 'DUPLICATE_OUTCOME_GAME_ID' });
       continue;
     }
-
-    if (completedAtMs === null) {
-      addBlock(
-        'MISSING_FINAL_COMPLETION',
-        `Game ${record.gamePk} is a required final outcome but has no completion timestamp; completion is unknown.`,
-        'MISSING_FINAL_COMPLETION',
-        record.gamePk,
-      );
-      addExclusion(record.gamePk, 'MISSING_FINAL_COMPLETION');
+    if (scheduleIndexes.length === 0) {
+      blockGroup('UNEXPECTED_OUTCOME_OBSERVATION', 'STRUCTURAL_ERROR_IN_REQUIRED_EVIDENCE',
+        `Outcome for gamePk ${gamePk} has no matching raw schedule.`, 'UNEXPECTED_OUTCOME_OBSERVATION');
+      exclusions.push({ gamePk, reason: 'UNEXPECTED_OUTCOME_OBSERVATION' });
       continue;
     }
-
-    if (innings === null) {
-      addBlock(
-        'MISSING_INNINGS_EVIDENCE',
-        `Game ${record.gamePk} is a required final outcome but has no innings value; extra-inning counts cannot be computed truthfully.`,
-        null,
-        record.gamePk,
-      );
-      addExclusion(record.gamePk, 'MISSING_INNINGS_EVIDENCE');
+    const record = recordsByPk.get(gamePk);
+    if (record === undefined || record.hasOutcomeObservation !== (outcomeIndexes.length === 1)) {
+      blockGroup('UNRESOLVED_POPULATION_MEMBERSHIP', 'STRUCTURAL_ERROR_IN_REQUIRED_EVIDENCE',
+        `Game ${gamePk} has no unambiguous validated schedule/outcome pair.`, null);
+      exclusions.push({ gamePk, reason: 'UNRESOLVED_POPULATION_MEMBERSHIP' });
       continue;
     }
-
-    if (scheduledStartMs === null) {
-      addBlock(
-        'MISSING_SCHEDULED_START',
-        `Game ${record.gamePk} has a completed outcome but no scheduled start; the historical aggregator input cannot be represented truthfully.`,
-        null,
-        record.gamePk,
-      );
-      addExclusion(record.gamePk, 'MISSING_SCHEDULED_START');
-      continue;
-    }
-
-    const recordBlocks = record.diagnostics.filter((diagnostic) =>
-      STRUCTURAL_BLOCK_DIAGNOSTIC_CODES.has(diagnostic.code),
-    );
-    for (const diagnostic of recordBlocks) {
-      const mapped =
-        BLOCK_CODE_BY_DIAGNOSTIC[diagnostic.code] ??
-        'STRUCTURAL_ERROR_IN_REQUIRED_EVIDENCE';
-      addBlock(mapped, diagnostic.message, diagnostic.code, record.gamePk);
-      addExclusion(record.gamePk, exclusionForBlockCode(mapped));
-    }
-    if (blocks.length > blocksBeforeRecord) continue;
-
-    if (
-      record.status === 'SUSPENDED' ||
-      record.status === 'LIVE' ||
-      record.status === 'RESUMED' ||
-      record.status === 'IN_PROGRESS'
-    ) {
-      addBlock(
-        'UNRESOLVED_POTENTIALLY_RELEVANT_GAME',
-        `Game ${record.gamePk} has an unresolved or in-progress status; completion is ambiguous and is not treated as a completed result.`,
-        'UNRESOLVED_POTENTIALLY_RELEVANT_GAME',
-        record.gamePk,
-      );
-      addExclusion(record.gamePk, 'UNRESOLVED_POTENTIALLY_RELEVANT_GAME');
-      continue;
-    }
-
-    if (
-      record.temporalClassification === 'UNDETERMINED' ||
-      record.temporalClassification === 'RECONSTRUCTION_COMPLETION_UNDETERMINED'
-    ) {
-      addBlock(
-        'UNRESOLVED_TEMPORAL_EVIDENCE',
-        `Game ${record.gamePk} has unresolved temporal evidence; its availability and completion are not established.`,
-        null,
-        record.gamePk,
-      );
-      addExclusion(record.gamePk, 'UNRESOLVED_TEMPORAL_EVIDENCE');
-      continue;
-    }
-
-    if (acquisitionMode === 'GENUINE_PROSPECTIVE') {
-      if (!record.preCutoffEvidenceAvailable) {
-        addBlock(
-          'POST_CUTOFF_PROSPECTIVE_OBSERVATION',
-          `Game ${record.gamePk} was not demonstrated available before the cutoff; prospective acquisition after the cutoff is not pre-cutoff evidence.`,
-          'PROSPECTIVE_POST_CUTOFF_ACQUISITION_NOT_PRE_CUTOFF',
-          record.gamePk,
-        );
-        addExclusion(record.gamePk, 'POST_CUTOFF_PROSPECTIVE_OBSERVATION');
-        continue;
-      }
-      if (completedAtMs >= cutoffEpochMs) {
-        addExclusion(record.gamePk, 'CUTOFF_NOT_STRICTLY_BEFORE');
-        continue;
-      }
-    } else if (completedAtMs >= cutoffEpochMs) {
-      addExclusion(record.gamePk, 'CUTOFF_NOT_STRICTLY_BEFORE');
-      continue;
-    }
-
-    const completionSource = record.completedAtSource;
-    if (completionSource !== 'LAST_COMPLETED_PLAY_END') {
-      addBlock(
-        'COMPLETION_SOURCE_NOT_LAST_COMPLETED_PLAY_END',
-        `Game ${record.gamePk} has a completion timestamp but completedAtSource is ${completionSource === null ? 'null' : JSON.stringify(completionSource)}; the protected historical input only supports LAST_COMPLETED_PLAY_END, so it cannot be mapped as last-play evidence.`,
-        null,
-        record.gamePk,
-      );
-      addExclusion(record.gamePk, 'UNSUPPORTED_COMPLETION_SOURCE');
-      continue;
-    }
-
-    if (runsScored === runsAllowed) {
-      addExclusion(
-        record.gamePk,
-        'TIED_SCORE_EXCLUDED_BY_EXISTING_AGGREGATOR',
-      );
-    }
-
-    const candidate = toAggregatableCandidate(record, completionSource);
-    if (candidate === null) {
-      addBlock(
-        'MISSING_REQUIRED_OBSERVATION',
-        `Game ${record.gamePk} cannot be represented as a historical team game without inventing missing fields.`,
-        null,
-        record.gamePk,
-      );
-      addExclusion(record.gamePk, 'UNRESOLVED_POTENTIALLY_RELEVANT_GAME');
-      continue;
-    }
-
-    candidates.push(candidate);
+    const rawOutcome = outcomes[outcomeIndexes[0]];
+    const classified = classifyRetainedGame({
+      ...parameters, record, diagnostics,
+      requiredOutcomeMissing: requiredMissing.has(gamePk),
+      outcomeStatus: isPlainObject(rawOutcome) ? rawOutcome.status : null,
+    });
+    ledgerEntries.push(makeLedgerEntry(group, classified.classification, classified.reason, diagnostics, record));
+    if (classified.candidate !== null) candidates.push(classified.candidate);
+    if (classified.exclusion !== null) exclusions.push(classified.exclusion);
+    if (classified.block !== null) blocks.push(classified.block);
   }
+  return { ledgerEntries, candidates, exclusions: sortExclusions(exclusions), blocks };
+}
 
+function buildPopulationReconciliation(
+  groups: readonly PopulationGroup[],
+  ledgerEntries: readonly MLBOperationalTeamHistoryPopulationObservationV1[],
+  validatorReconciliationStatus: MLBOperationalTeamGameReconciliationStatus | null,
+  blocked: boolean,
+): MLBOperationalTeamHistoryPopulationReconciliationV1 {
+  const rawScheduleObservationCount = groups.reduce((n, group) => n + group.scheduleIndexes.length, 0);
+  const rawOutcomeObservationCount = groups.reduce((n, group) => n + group.outcomeIndexes.length, 0);
+  const duplicateCounts = groups.map((group) =>
+    Math.max(0, group.scheduleIndexes.length - 1) + Math.max(0, group.outcomeIndexes.length - 1),
+  );
+  const count = (classification: MLBOperationalTeamHistoryPopulationClassificationV1) =>
+    ledgerEntries.filter((entry) => entry.classification === classification).length;
+  const rawObservationCount = rawScheduleObservationCount + rawOutcomeObservationCount;
+  // Match full slot references, not just totals: omissions and duplicate ledger
+  // references must not cancel each other out.
+  const pendingSchedule = new Set(groups.flatMap((group) => group.scheduleIndexes));
+  const pendingOutcome = new Set(groups.flatMap((group) => group.outcomeIndexes));
+  let unexpectedReferences = 0;
+  for (const entry of ledgerEntries) {
+    for (const { kind, index } of entry.observations) {
+      if (!(kind === 'SCHEDULE' ? pendingSchedule : pendingOutcome).delete(index)) unexpectedReferences += 1;
+    }
+  }
+  const unaccountedObservationCount = pendingSchedule.size + pendingOutcome.size + unexpectedReferences;
+  const unresolvedEvidenceDefectCount = count('UNRESOLVED_EVIDENCE_DEFECT');
   return {
-    candidates: candidates.slice().sort((left, right) => left.gamePk - right.gamePk),
-    exclusions: sortExclusions(exclusions),
-    blocks: dedupeBlocks(blocks),
+    validatorReconciliationStatus,
+    scopedStatus: blocked || unaccountedObservationCount !== 0 || unresolvedEvidenceDefectCount > 0 ? 'BLOCKED' : 'RECONCILED',
+    rawObservationCount,
+    rawScheduleObservationCount,
+    rawOutcomeObservationCount,
+    uniqueGameCount: groups.filter((group) => group.gamePk !== null).length,
+    duplicateObservationCount: duplicateCounts.reduce((n, count) => n + count, 0),
+    unaccountedObservationCount,
+    validatedCandidateCount: count('VALIDATED_CANDIDATE'),
+    positivelyEstablishedExclusionCount: count('POSITIVE_EXCLUSION'),
+    unresolvedEvidenceDefectCount,
+    duplicateRepresentationCount: duplicateCounts.filter((count) => count > 0).length,
+    aggregatorExcludedCount: count('AGGREGATOR_EXCLUDED'),
+    observations: ledgerEntries,
   };
 }
 
 function collectCollectionBlocks(
   validation: MLBOperationalTeamGameCollectionResultV1,
-  relevantGamePks: ReadonlySet<number>,
-  teamIdentityRequired: boolean,
+  reconciliation: ReconcilePopulationResult,
+  acquisitionMode: MLBOperationalEvidenceMode,
 ): readonly MLBOperationalTeamHistoryBlockReasonV1[] {
   const blocks: MLBOperationalTeamHistoryBlockReasonV1[] = [];
 
@@ -761,62 +1062,16 @@ function collectCollectionBlocks(
     );
   }
 
-  if (validation.reconciliationStatus === 'INVALID_OR_CONFLICTING') {
-    add(
-      'RECONCILIATION_NOT_INTERNAL',
-      'The collection is not internally reconciled; conflicting or invalid evidence blocks aggregation.',
-      null,
-      null,
-    );
+  for (const diagnostic of validation.diagnostics) {
+    if (diagnostic.severity !== 'ERROR') continue;
+    const mapped =
+      BLOCK_CODE_BY_DIAGNOSTIC[diagnostic.code] ??
+      'STRUCTURAL_ERROR_IN_REQUIRED_EVIDENCE';
+    add(mapped, diagnostic.message, diagnostic.code, diagnostic.gamePk);
   }
 
-  if (validation.missingRequiredOutcomeGameIds.length > 0) {
-    add(
-      'MISSING_REQUIRED_OBSERVATION_POPULATION',
-      `Relevant games missing a required outcome observation: ${uniqueSortedNumbers(validation.missingRequiredOutcomeGameIds).join(', ')}.`,
-      null,
-      null,
-    );
-  }
-
-  if (validation.incompleteOutcomeGameIds.length > 0) {
-    add(
-      'INCOMPLETE_REQUIRED_OUTCOME_POPULATION',
-      `Relevant games with incomplete required outcomes: ${uniqueSortedNumbers(validation.incompleteOutcomeGameIds).join(', ')}.`,
-      null,
-      null,
-    );
-  }
-
-  if (!validation.teamSideIdentity.fullyVerified && teamIdentityRequired) {
-    add(
-      'TEAM_SIDE_IDENTITY_NOT_FULLY_VERIFIED',
-      'Team-side identity is not fully verified for the required evidence population.',
-      null,
-      null,
-    );
-  }
-
-  if (validation.conflictingGameIds.length > 0) {
-    add(
-      'DUPLICATE_OR_CONFLICTING_GAME_IDS',
-      `Conflicting or duplicate game IDs: ${uniqueSortedNumbers(validation.conflictingGameIds).join(', ')}.`,
-      null,
-      null,
-    );
-  }
-
-  if (validation.missingSourceSeasonGameIds.length > 0) {
-    add(
-      'MISSING_SOURCE_SEASON',
-      `Games with missing source season: ${uniqueSortedNumbers(validation.missingSourceSeasonGameIds).join(', ')}.`,
-      null,
-      null,
-    );
-  }
-
-  const target = validation.targetGameRecord;
-  if (target === null) {
+  const target = validation.target;
+  if (validation.targetGameRecord === null) {
     add(
       'TARGET_IDENTITY_NOT_RESOLVED',
       'The target game is not represented by exactly one schedule record; target identity is unresolved.',
@@ -824,10 +1079,10 @@ function collectCollectionBlocks(
       null,
     );
   } else if (
-    target.homeTeamId === null ||
-    target.awayTeamId === null ||
-    target.homeTeamId !== validation.target.homeTeamId ||
-    target.awayTeamId !== validation.target.awayTeamId
+    validation.targetGameRecord.homeTeamId === null ||
+    validation.targetGameRecord.awayTeamId === null ||
+    validation.targetGameRecord.homeTeamId !== target.homeTeamId ||
+    validation.targetGameRecord.awayTeamId !== target.awayTeamId
   ) {
     add(
       'TARGET_IDENTITY_NOT_RESOLVED',
@@ -837,28 +1092,33 @@ function collectCollectionBlocks(
     );
   }
 
-  for (const diagnostic of validation.diagnostics) {
-    if (diagnostic.severity !== 'ERROR') continue;
-    const gamePk = diagnostic.gamePk;
-    const affectsRequiredEvidence =
-      diagnostic.scope !== 'RECORD' ||
-      (gamePk !== null && relevantGamePks.has(gamePk)) ||
-      (gamePk !== null &&
-        (validation.conflictingGameIds.includes(gamePk) ||
-          validation.incompleteOutcomeGameIds.includes(gamePk) ||
-          validation.missingRequiredOutcomeGameIds.includes(gamePk) ||
-          validation.missingSourceSeasonGameIds.includes(gamePk)));
-    if (!affectsRequiredEvidence) continue;
-
-    const mapped =
-      BLOCK_CODE_BY_DIAGNOSTIC[diagnostic.code] ??
-      'STRUCTURAL_ERROR_IN_REQUIRED_EVIDENCE';
-    add(
-      mapped,
-      diagnostic.message,
-      diagnostic.code,
-      diagnostic.scope === 'RECORD' ? gamePk : null,
-    );
+  // The full validator is authoritative about the gap. Only a missing outcome
+  // on a proven historical exclusion can be irrelevant to the calculation.
+  const historicalExclusions = new Set(reconciliation.ledgerEntries.flatMap((entry) =>
+    entry.classification === 'POSITIVE_EXCLUSION' && (
+      entry.reason === 'GAME_TYPE_POLICY_EXCLUSION' ||
+      entry.reason === 'HISTORICALLY_EXCLUDED_NON_FINAL_STATUS' ||
+      entry.reason === 'NOT_RELEVANT_TO_INTENDED_TEAM'
+    ) ? [entry.gamePk] : [],
+  ));
+  const missing = validation.missingRequiredOutcomeGameIds.filter((gamePk) =>
+    acquisitionMode !== 'HISTORICAL_RECONSTRUCTION' || !historicalExclusions.has(gamePk),
+  );
+  if (missing.length > 0 || reconciliation.blocks.some(({ code }) => code === 'MISSING_REQUIRED_OUTCOME_OBSERVATION')) {
+    add('MISSING_REQUIRED_OBSERVATION_POPULATION',
+      'One or more required outcome observations are missing.',
+      'MISSING_REQUIRED_OUTCOME_OBSERVATION', null);
+  }
+  if (validation.incompleteOutcomeGameIds.length > 0) {
+    add('INCOMPLETE_REQUIRED_OUTCOME_POPULATION',
+      `Incomplete outcome observations: ${validation.incompleteOutcomeGameIds.join(', ')}.`, null, null);
+  }
+  if (validation.conflictingGameIds.length > 0) {
+    add('DUPLICATE_OR_CONFLICTING_GAME_IDS',
+      `Conflicting or duplicate game IDs: ${validation.conflictingGameIds.join(', ')}.`, null, null);
+  }
+  if (validation.reconciliationStatus === 'INVALID_OR_CONFLICTING') {
+    add('RECONCILIATION_NOT_INTERNAL', 'The full collection contains unresolved invalid or conflicting evidence.', null, null);
   }
 
   return dedupeBlocks(blocks);
@@ -895,9 +1155,22 @@ function buildResult(parameters: {
   readonly exclusions: readonly MLBOperationalTeamHistoryExclusionV1[];
   readonly blocks: readonly MLBOperationalTeamHistoryBlockReasonV1[];
   readonly aggregate: TeamHistoricalAggregate | null;
+  readonly populationReconciliation: MLBOperationalTeamHistoryPopulationReconciliationV1;
+  readonly validatorDiagnostics: readonly MLBOperationalTeamGameDiagnostic[];
 }): MLBOperationalTeamHistoryAggregationResultV1 {
-  const { team, context, validation, policy, status, includedGameIds, exclusions, blocks, aggregate } =
-    parameters;
+  const {
+    team,
+    context,
+    validation,
+    policy,
+    status,
+    includedGameIds,
+    exclusions,
+    blocks,
+    aggregate,
+    populationReconciliation,
+    validatorDiagnostics,
+  } = parameters;
 
   const references = validation === null
     ? []
@@ -913,10 +1186,19 @@ function buildResult(parameters: {
     context,
     gameTypePolicy: Object.freeze({
       policy,
-      includedGameTypes: policy === null ? [] : POLICY_GAME_TYPES[policy],
+      inclusionMode:
+        policy === null
+          ? 'FIXED_WHITELIST'
+          : isUnrestrictedGameTypePolicy(policy)
+            ? 'ALL_NON_NULL_PROVIDER_GAME_TYPES'
+            : 'FIXED_WHITELIST',
+      includedGameTypes:
+        policy === null ? [] : includedGameTypesForPolicy(policy),
       selectionStatus: policy === null ? 'NOT_SELECTED' : 'EXPERIMENTAL_DIAGNOSTIC_ONLY',
       scientificStatus: 'UNRESOLVED',
     }),
+    populationReconciliation,
+    validatorDiagnostics,
     evidenceAcquisitionMode: validation === null
       ? null
       : validation.context.acquisitionMode,
@@ -965,6 +1247,8 @@ function blockedResult(parameters: {
   readonly policy: MLBOperationalTeamHistoryGameTypePolicyV1 | null;
   readonly exclusions: readonly MLBOperationalTeamHistoryExclusionV1[];
   readonly blocks: readonly MLBOperationalTeamHistoryBlockReasonV1[];
+  readonly populationReconciliation: MLBOperationalTeamHistoryPopulationReconciliationV1;
+  readonly validatorDiagnostics: readonly MLBOperationalTeamGameDiagnostic[];
 }): MLBOperationalTeamHistoryAggregationResultV1 {
   return buildResult({
     team: parameters.team,
@@ -976,6 +1260,12 @@ function blockedResult(parameters: {
     exclusions: parameters.exclusions,
     blocks: parameters.blocks,
     aggregate: null,
+    populationReconciliation: {
+      ...parameters.populationReconciliation,
+      scopedStatus: parameters.populationReconciliation.scopedStatus === 'NO_RELEVANT_EVIDENCE'
+        ? 'NO_RELEVANT_EVIDENCE' : 'BLOCKED',
+    },
+    validatorDiagnostics: parameters.validatorDiagnostics,
   });
 }
 
@@ -1001,11 +1291,22 @@ export function aggregateMLBOperationalTeamHistoryV1(
     ? undefined
     : input.collection;
 
+  const groups = isPlainObject(rawCollection) ? buildPopulationGroups(rawCollection) : [];
+  // Neither the validator input nor its full verdict are filtered by policy.
+  const validation = isPlainObject(rawCollection)
+    ? validateMLBOperationalTeamGameCollectionV1(rawCollection) : null;
+  const rejectedLedger = () => buildPopulationReconciliation(
+    groups,
+    groups.map((group) => makeLedgerEntry(group, 'UNRESOLVED_EVIDENCE_DEFECT', 'COLLECTION_OR_POLICY_REJECTED', [])),
+    validation?.reconciliationStatus ?? null,
+    true,
+  );
+
   if (policy === null) {
     return blockedResult({
       team: null,
       context: null,
-      validation: null,
+      validation,
       policy: null,
       exclusions: [],
       blocks: [
@@ -1016,10 +1317,12 @@ export function aggregateMLBOperationalTeamHistoryV1(
           null,
         ),
       ],
+      populationReconciliation: rejectedLedger(),
+      validatorDiagnostics: validation?.diagnostics ?? [],
     });
   }
 
-  if (!isPlainObject(rawCollection)) {
+  if (!isPlainObject(rawCollection) || validation === null) {
     return blockedResult({
       team: null,
       context: null,
@@ -1034,12 +1337,10 @@ export function aggregateMLBOperationalTeamHistoryV1(
           null,
         ),
       ],
+      populationReconciliation: rejectedLedger(),
+      validatorDiagnostics: [],
     });
   }
-
-  // The adapter never trusts a caller-constructed validation result: it runs
-  // the locked validator internally on the supplied collection.
-  const validation = validateMLBOperationalTeamGameCollectionV1(rawCollection);
 
   const context: MLBOperationalTeamHistoryContextV1 | null = Object.freeze({
     season: validation.context.season,
@@ -1088,6 +1389,8 @@ export function aggregateMLBOperationalTeamHistoryV1(
           null,
         ),
       ],
+      populationReconciliation: rejectedLedger(),
+      validatorDiagnostics: validation.diagnostics,
     });
   }
 
@@ -1106,6 +1409,8 @@ export function aggregateMLBOperationalTeamHistoryV1(
           null,
         ),
       ],
+      populationReconciliation: rejectedLedger(),
+      validatorDiagnostics: validation.diagnostics,
     });
   }
 
@@ -1126,6 +1431,8 @@ export function aggregateMLBOperationalTeamHistoryV1(
           null,
         ),
       ],
+      populationReconciliation: rejectedLedger(),
+      validatorDiagnostics: validation.diagnostics,
     });
   }
 
@@ -1134,22 +1441,27 @@ export function aggregateMLBOperationalTeamHistoryV1(
       .filter((record) => record.isRelevantToIntendedTeam)
       .map((record) => record.gamePk),
   );
-  const teamIdentityRequired = validation.records.some(
-    (record) =>
-      record.isRelevantToIntendedTeam &&
-      !record.isTargetGame &&
-      record.hasOutcomeObservation,
-  );
 
-  const classification = classifyRecords(
-    validation.records,
+  const reconciliation = reconcilePopulation({
+    collection: rawCollection,
+    groups,
+    validation,
     policy,
     cutoffEpochMs,
     acquisitionMode,
-  );
+    intendedTeamId: team.intendedTeamId,
+  });
 
   const prospectiveCollectionBlocks: MLBOperationalTeamHistoryBlockReasonV1[] = [];
   if (acquisitionMode === 'GENUINE_PROSPECTIVE') {
+    if (isUnrestrictedGameTypePolicy(policy)) {
+      prospectiveCollectionBlocks.push(blockReason(
+        'UNRESTRICTED_HISTORICAL_POLICY_NOT_AUTHORIZED_IN_PROSPECTIVE_MODE',
+        'The unrestricted historical policy is authorized only for HISTORICAL_RECONSTRUCTION in this phase; prospective use is unsupported and fails closed.',
+        null,
+        null,
+      ));
+    }
     if (context.scheduleAcquiredAtEpochMs === null) {
       prospectiveCollectionBlocks.push(blockReason(
         'COLLECTION_SCHEDULE_ACQUISITION_NOT_PRE_CUTOFF_AVAILABILITY',
@@ -1183,18 +1495,32 @@ export function aggregateMLBOperationalTeamHistoryV1(
 
   const collectionBlocks = collectCollectionBlocks(
     validation,
-    relevantGamePks,
-    teamIdentityRequired,
+    reconciliation,
+    acquisitionMode,
   );
   const blocks = dedupeBlocks([
     ...prospectiveCollectionBlocks,
     ...collectionBlocks,
-    ...classification.blocks,
+    ...reconciliation.blocks,
   ]);
-  const exclusions = classification.exclusions;
+  const exclusions = reconciliation.exclusions;
+  const baseLedger = buildPopulationReconciliation(groups, reconciliation.ledgerEntries, validation.reconciliationStatus, blocks.length > 0);
 
-  if (blocks.length > 0) {
-    return blockedResult({ team, context, validation, policy, exclusions, blocks });
+  if (baseLedger.scopedStatus === 'BLOCKED') {
+    const ledgerBlocks = baseLedger.unaccountedObservationCount === 0 ? blocks : [
+      ...blocks,
+      blockReason('STRUCTURAL_ERROR_IN_REQUIRED_EVIDENCE', 'The population ledger does not account for every raw observation exactly once.', null, null),
+    ];
+    return blockedResult({
+      team,
+      context,
+      validation,
+      policy,
+      exclusions,
+      blocks: ledgerBlocks,
+      populationReconciliation: baseLedger,
+      validatorDiagnostics: validation.diagnostics,
+    });
   }
 
   if (relevantGamePks.size === 0) {
@@ -1212,38 +1538,42 @@ export function aggregateMLBOperationalTeamHistoryV1(
           null,
         ),
       ],
+      populationReconciliation: {
+        ...baseLedger,
+        scopedStatus: 'NO_RELEVANT_EVIDENCE',
+      },
+      validatorDiagnostics: validation.diagnostics,
     });
   }
 
-  if (classification.candidates.length === 0) {
-    const emptyAggregate = aggregateTeamHistory(
-      [],
-      team.intendedTeamId,
-      new Date(cutoffEpochMs),
-    );
-    return buildResult({
-      team,
-      context,
-      validation,
-      policy,
-      status: 'COMPUTED_WITHOUT_ELIGIBLE_GAMES',
-      includedGameIds: [],
-      exclusions,
-      blocks: [],
-      aggregate: emptyAggregate,
-    });
-  }
 
   // Ties are passed through so the protected aggregator applies its own
   // exclusion and warning. The retained filter below mirrors that exclusion
   // solely to report the actual population in includedGameIds; it does not
   // replace the aggregation call or recompute any statistic.
-  const retainedCandidates = classification.candidates.filter(
+  const retainedCandidates = reconciliation.candidates.filter(
     (candidate) =>
       candidate.intendedTeamRunsScored !== candidate.intendedTeamRunsAllowed,
   );
 
-  const games: CompletedHistoricalTeamGame[] = classification.candidates.map(
+  const tiedGamePks = new Set(
+    reconciliation.candidates
+      .filter(
+        (candidate) =>
+          candidate.intendedTeamRunsScored === candidate.intendedTeamRunsAllowed,
+      )
+      .map((candidate) => candidate.gamePk),
+  );
+  const tieExclusions: MLBOperationalTeamHistoryExclusionV1[] = Array.from(tiedGamePks, (gamePk) => ({
+    gamePk,
+    reason: 'TIED_SCORE_EXCLUDED_BY_EXISTING_AGGREGATOR',
+  }));
+  const allExclusions = sortExclusions([
+    ...exclusions,
+    ...tieExclusions,
+  ]);
+
+  const games: CompletedHistoricalTeamGame[] = reconciliation.candidates.map(
     (candidate) => toCompletedHistoricalTeamGame(candidate, team.intendedTeamId),
   );
 
@@ -1259,7 +1589,7 @@ export function aggregateMLBOperationalTeamHistoryV1(
       context,
       validation,
       policy,
-      exclusions,
+      exclusions: allExclusions,
       blocks: [
         blockReason(
           'AGGREGATOR_POPULATION_MISMATCH',
@@ -1268,8 +1598,27 @@ export function aggregateMLBOperationalTeamHistoryV1(
           null,
         ),
       ],
+      populationReconciliation: baseLedger,
+      validatorDiagnostics: validation.diagnostics,
     });
   }
+
+  const updatedObservations = baseLedger.observations.map((entry) =>
+    entry.gamePk !== null && tiedGamePks.has(entry.gamePk)
+      ? {
+          ...entry,
+          classification: 'AGGREGATOR_EXCLUDED' as const,
+          reason: 'TIED_SCORE_EXCLUDED_BY_EXISTING_AGGREGATOR',
+          retainedForAggregation: false,
+          observations: entry.observations.map((observation) => ({
+            ...observation,
+            classification: 'AGGREGATOR_EXCLUDED' as const,
+            reason: 'TIED_SCORE_EXCLUDED_BY_EXISTING_AGGREGATOR',
+          })),
+        }
+      : entry,
+  );
+  const updatedLedger = buildPopulationReconciliation(groups, updatedObservations, validation.reconciliationStatus, false);
 
   if (retainedCandidates.length === 0) {
     return buildResult({
@@ -1279,9 +1628,11 @@ export function aggregateMLBOperationalTeamHistoryV1(
       policy,
       status: 'COMPUTED_WITHOUT_ELIGIBLE_GAMES',
       includedGameIds: [],
-      exclusions,
+      exclusions: allExclusions,
       blocks: [],
       aggregate,
+      populationReconciliation: updatedLedger,
+      validatorDiagnostics: validation.diagnostics,
     });
   }
 
@@ -1292,8 +1643,10 @@ export function aggregateMLBOperationalTeamHistoryV1(
     policy,
     status: 'COMPUTED',
     includedGameIds: retainedCandidates.map((candidate) => candidate.gamePk),
-    exclusions,
+    exclusions: allExclusions,
     blocks: [],
     aggregate,
+    populationReconciliation: updatedLedger,
+    validatorDiagnostics: validation.diagnostics,
   });
 }

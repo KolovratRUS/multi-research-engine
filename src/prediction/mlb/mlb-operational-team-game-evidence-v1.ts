@@ -126,6 +126,10 @@ export type MLBOperationalTeamGameDiagnosticCode =
   | 'INVALID_OFFICIAL_DATE'
   | 'INVALID_SCHEDULE_TIMESTAMP'
   | 'INVALID_SCHEDULE_STATUS'
+  | 'INVALID_SCHEDULE_PROVIDER_SEQUENCE'
+  | 'INVALID_SCHEDULE_DOUBLE_HEADER'
+  | 'INVALID_SCHEDULE_GAME_NUMBER'
+  | 'INVALID_SCHEDULE_RESCHEDULED_FROM_GAME_PK'
   | 'INVALID_SCHEDULE_SOURCE'
   | 'MISSING_SCHEDULE_SOURCE'
   | 'INVALID_ACQUISITION_TIMESTAMP'
@@ -209,6 +213,23 @@ export interface MLBOperationalTeamGameScheduleEntryV1 {
   readonly scheduleSource: string | null;
   readonly acquiredAt: Date | null;
   readonly providerObservationTime: Date | null;
+  /**
+   * Reported position within a provider response, when supplied. This value
+   * alone does not authenticate response membership or order.
+   */
+  readonly providerSequence?: number | null;
+  /**
+   * Authentic raw provider double-header marker. Preserved without
+   * normalization so distinct double-header games are never collapsed.
+   */
+  readonly doubleHeader?: string | null;
+  /** Authentic raw provider game number within a double-header or series. */
+  readonly gameNumber?: number | null;
+  /**
+   * Authentic provider rescheduling link when the provider supplies one.
+   * A link never collapses distinct numeric gamePks.
+   */
+  readonly rescheduledFromGamePk?: number | null;
 }
 
 export interface MLBOperationalTeamGameTeamScoreLabelV1 {
@@ -272,6 +293,10 @@ export interface MLBOperationalTeamGameEvidenceRecordV1 {
   readonly sourceSeasonStatus: MLBOperationalSourceSeasonStatus;
   readonly rawGameType: string | null;
   readonly officialDate: string | null;
+  readonly providerSequence: number | null;
+  readonly doubleHeader: string | null;
+  readonly gameNumber: number | null;
+  readonly rescheduledFromGamePk: number | null;
   /**
    * Immutable epoch milliseconds (milliseconds since the UNIX epoch). The
    * validator never exposes mutable Date objects in its output, so a caller
@@ -555,6 +580,10 @@ interface WorkingScheduleEntry {
   readonly scheduleSource: string | null;
   readonly acquiredAt: Date | null;
   readonly providerObservationTime: Date | null;
+  readonly providerSequence: number | null;
+  readonly doubleHeader: string | null;
+  readonly gameNumber: number | null;
+  readonly rescheduledFromGamePk: number | null;
   diagnostics: MLBOperationalTeamGameDiagnostic[];
   hasStructuralError: boolean;
 }
@@ -690,6 +719,18 @@ function normalizeScheduleEntry(
       ),
     );
   }
+  if (rawGameType !== null && rawGameType.trim().length === 0) {
+    hasStructuralError = true;
+    diagnostics.push(
+      diagnostic(
+        'INVALID_SCHEDULE_GAME_TYPE',
+        'ERROR',
+        'RECORD',
+        gamePk,
+        'schedule entry rawGameType must be a non-empty string or null.',
+      ),
+    );
+  }
 
   const officialDate = readStringOrNull(entry.officialDate);
   if (entry.officialDate !== null && entry.officialDate !== undefined && officialDate === null) {
@@ -795,6 +836,80 @@ function normalizeScheduleEntry(
     );
   }
 
+  const providerSequence = readNonNegativeInteger(entry.providerSequence);
+  if (
+    entry.providerSequence !== null &&
+    entry.providerSequence !== undefined &&
+    providerSequence === null
+  ) {
+    hasStructuralError = true;
+    diagnostics.push(
+      diagnostic(
+        'INVALID_SCHEDULE_PROVIDER_SEQUENCE',
+        'ERROR',
+        'RECORD',
+        gamePk,
+        'schedule entry providerSequence must be a non-negative safe integer or null.',
+      ),
+    );
+  }
+
+  const doubleHeader = readStringOrNull(entry.doubleHeader);
+  if (
+    entry.doubleHeader !== null &&
+    entry.doubleHeader !== undefined &&
+    doubleHeader === null
+  ) {
+    hasStructuralError = true;
+    diagnostics.push(
+      diagnostic(
+        'INVALID_SCHEDULE_DOUBLE_HEADER',
+        'ERROR',
+        'RECORD',
+        gamePk,
+        'schedule entry doubleHeader must be a string or null.',
+      ),
+    );
+  }
+
+  const gameNumber = readPositiveSafeInteger(entry.gameNumber);
+  if (
+    entry.gameNumber !== null &&
+    entry.gameNumber !== undefined &&
+    gameNumber === null
+  ) {
+    hasStructuralError = true;
+    diagnostics.push(
+      diagnostic(
+        'INVALID_SCHEDULE_GAME_NUMBER',
+        'ERROR',
+        'RECORD',
+        gamePk,
+        'schedule entry gameNumber must be a positive safe integer or null.',
+      ),
+    );
+  }
+
+  const rescheduledFromGamePk = readPositiveSafeInteger(
+    entry.rescheduledFromGamePk,
+  );
+  if (
+    entry.rescheduledFromGamePk !== null &&
+    entry.rescheduledFromGamePk !== undefined &&
+    rescheduledFromGamePk === null
+  ) {
+    hasStructuralError = true;
+    diagnostics.push(
+      diagnostic(
+        'INVALID_SCHEDULE_RESCHEDULED_FROM_GAME_PK',
+        'ERROR',
+        'RECORD',
+        gamePk,
+        'schedule entry rescheduledFromGamePk must be a positive safe integer or null.',
+      ),
+    );
+  }
+
   return {
     index,
     gamePk: gamePk === null ? 0 : gamePk,
@@ -813,6 +928,10 @@ function normalizeScheduleEntry(
       providerObservationTimeResolution.state === 'valid'
         ? providerObservationTimeResolution.value
         : null,
+    providerSequence,
+    doubleHeader,
+    gameNumber,
+    rescheduledFromGamePk,
     diagnostics,
     hasStructuralError,
   };
@@ -1847,6 +1966,10 @@ function buildRecord(
     sourceSeasonStatus: entry.sourceSeasonStatus,
     rawGameType: entry.rawGameType,
     officialDate: entry.officialDate,
+    providerSequence: entry.providerSequence,
+    doubleHeader: entry.doubleHeader,
+    gameNumber: entry.gameNumber,
+    rescheduledFromGamePk: entry.rescheduledFromGamePk,
     scheduledStartEpochMs: toEpochMs(entry.scheduledStart),
     status: entry.status,
     homeScore: outcome === null ? null : outcome.homeScore,
@@ -2246,23 +2369,21 @@ export function validateMLBOperationalTeamGameCollectionV1(
   }
   const duplicateSchedulePks = new Set<number>();
   for (const [gamePk, count] of scheduleCounts) {
-    if (count > 1) {
-      duplicateSchedulePks.add(gamePk);
-      for (const entry of scheduleEntries) {
-        if (entry.gamePk === gamePk) {
-          entry.diagnostics.push(
-            diagnostic(
-              'DUPLICATE_SCHEDULE_GAME_ID',
-              'ERROR',
-              'RECORD',
-              gamePk,
-              'Duplicate schedule gamePk values are never silently resolved.',
-            ),
-          );
-          entry.hasStructuralError = true;
-        }
-      }
-    }
+    if (count <= 1) continue;
+    duplicateSchedulePks.add(gamePk);
+  }
+  for (const entry of scheduleEntries) {
+    if (!duplicateSchedulePks.has(entry.gamePk)) continue;
+    entry.diagnostics.push(
+      diagnostic(
+        'DUPLICATE_SCHEDULE_GAME_ID',
+        'ERROR',
+        'RECORD',
+        entry.gamePk,
+        'Duplicate schedule gamePk values are never silently resolved.',
+      ),
+    );
+    entry.hasStructuralError = true;
   }
 
   const outcomeCounts = new Map<number, number>();
@@ -2296,6 +2417,7 @@ export function validateMLBOperationalTeamGameCollectionV1(
       uniqueScheduleByPk.set(entry.gamePk, entry);
     }
   }
+
   const uniqueOutcomeByPk = new Map<number, WorkingOutcomeEntry>();
   for (const entry of outcomeEntries) {
     if (!duplicateOutcomePks.has(entry.gamePk)) {
