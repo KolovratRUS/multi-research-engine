@@ -1,8 +1,11 @@
-import { describe, expect, it } from 'vitest';
+import { createHash } from 'node:crypto';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   aggregateMLBOperationalTeamHistoryV1,
+  aggregateMLBRetainedPrimaryTeamHistoryV1,
   type MLBOperationalTeamHistoryAggregationInputV1,
   type MLBOperationalTeamHistoryAggregationResultV1,
+  type MLBRetainedPrimaryTeamHistoryBytesV1,
 } from '@/prediction/mlb/mlb-operational-team-history-aggregation-v1';
 import {
   MLB_OPERATIONAL_TEAM_GAME_EVIDENCE_V1,
@@ -20,6 +23,13 @@ const TARGET_START = new Date('2026-07-20T17:00:00.000Z');
 const R_ONLY = 'REGULAR_SEASON_ONLY_EXPERIMENT' as const;
 const R_AND_S = 'REGULAR_AND_SPRING_EXPERIMENT' as const;
 const UNRESTRICTED = 'UNRESTRICTED_HISTORICAL_EXPERIMENT' as const;
+
+it('rejects forged retained-primary bytes without an evaluated collection', async () => {
+  const forged = new TextEncoder().encode('{}');
+  expect(await aggregateMLBRetainedPrimaryTeamHistoryV1({ primaryInputs: forged, scheduleProjection: forged, scheduleAcquisition: forged }, {
+    targetGamePk: 822835, intendedTeamId: 141, gameTypePolicy: UNRESTRICTED,
+  })).toEqual({ status: 'REJECTED', code: 'UNVERIFIED_HISTORICAL_SCHEDULE_EVIDENCE' });
+});
 
 interface PriorSpec {
   readonly gamePk: number;
@@ -851,5 +861,315 @@ describe('Hypothesis C policy scoping and positive population reconciliation', (
     expect(result.canonicalFeatureVector).toBeNull();
     expect(result.historicalAvailabilityDemonstrated).toBe(false);
     expect(result.externalScheduleCompleteness).toBe('NOT_ESTABLISHED');
+  });
+});
+
+it.each([R_ONLY, R_AND_S, UNRESTRICTED])('ordinary callers cannot assert Completed Early (%s)', (policy) => {
+  const final = priorGame({ gamePk: 1001, day: '2026-07-10', homeScore: 5, awayScore: 3 });
+  const unknown = { ...final.schedule, gamePk: 1002, status: 'UNKNOWN' };
+  const details = { detailedState: 'Completed Early', codedGameState: 'F', abstractGameState: 'Final' };
+  const plain = collection([final], { schedule: [final.schedule, unknown, targetEntry()] });
+  const claimed = { ...plain, schedule: [final.schedule, { ...unknown, ...details }, targetEntry()] };
+  const input = { collection: claimed, gameTypePolicy: policy, completedEarlyEvidence: details,
+    resolveStatus: () => 'CANCELLED', verifiedContext: new Map([[1, details]]) };
+  for (const result of [run(plain, policy), aggregateMLBOperationalTeamHistoryV1(input)]) {
+    expect(result.aggregationStatus).toBe('BLOCKED');
+    expect(result.aggregate).toBeNull();
+    expect(ledgerFor(result, 1002)?.completedEarlyEvidence).toBeUndefined();
+    expect(ledgerFor(result, 1002)?.classification).toBe('UNRESOLVED_EVIDENCE_DEFECT');
+  }
+});
+
+const EARLY_PK = 1002;
+const EARLY_REASON = 'HISTORICALLY_EXCLUDED_AUTHENTICATED_COMPLETED_EARLY';
+const PROOF_BLOCK = 'UNVERIFIED_HISTORICAL_SCHEDULE_EVIDENCE';
+const rejection = { status: 'REJECTED', code: PROOF_BLOCK };
+const PIN_MODULE = '@/prediction/mlb/mlb-operational-team-history-retained-schedule-pins-v1';
+const INPUT_PATH = 'P5F-C7B-S5B-S14R/inputs.json';
+const EARLY_STATUS = { detailedState: 'Completed Early', codedGameState: 'F', abstractGameState: 'Final' };
+
+function retainedFixture(source: 'S9' | 'S11R' = 'S9', acquiredAt = '2026-12-10T03:43:22.616Z') {
+  const isS9 = source === 'S9';
+  const phase = `P5F-C7B-S5B-${source}`;
+  const projectionPath = `${phase}/${isS9 ? 'schedule-observations.json' : 'schedule-allowlisted.json'}`;
+  const acquisitionPath = `${phase}/${isS9 ? 'schedule-acquisition.json' : 'schedule-attempt-ledger.json'}`;
+  const targetGamePk = isS9 ? 822835 : 823071;
+  const intendedTeamId = isS9 ? 141 : 114;
+  const homeTeamId = isS9 ? 141 : 138;
+  const awayTeamId = isS9 ? 115 : 114;
+  const targetDay = isS9 ? '2026-04-01' : '2026-04-15';
+  const priorDay = isS9 ? '2026-03-31' : '2026-04-05';
+  const cutoff = `${targetDay}T11:15:00Z`;
+  const targetStart = `${targetDay}T17:15:00Z`;
+  const endpoint = '/api/v1/schedule';
+  const params = { sportId: isS9 ? '1' : 1, startDate: '2026-01-01', endDate: '2026-12-31', hydrate: 'probablePitcher,venue' };
+  const query = 'sportId=1&startDate=2026-01-01&endDate=2026-12-31&hydrate=probablePitcher%2Cvenue';
+  const url = `https://statsapi.mlb.com${endpoint}?${query}`;
+  const body = { bytes: 100, sha256: 'a'.repeat(64) };
+  const ledgerS9 = { phase, endpoint, params, url, status: 200, acquiredAt, ...body, requestCount: 1, retryAttempts: 0 };
+  const receiptS9 = { endpoint, url, status: 200, acquiredAt, responseBytes: body.bytes, responseSha256: body.sha256 };
+  const acquisition = { attempt: 1, url, params, dispatchTime: '2026-12-10T03:43:21.000Z', receiptTime: acquiredAt,
+    httpStatus: 200, bodyBytes: body.bytes, bodySha256: body.sha256, status: 'COMPLETED', acquisitionTime: acquiredAt };
+  const ledgerS11R = { version: 's11r-schedule-attempt-ledger-v1', updatedAt: acquiredAt, attempts: [acquisition] };
+  const provider = (gamePk: number, status: Partial<typeof EARLY_STATUS>, officialDate: string | null, scheduledStart: string | null) => ({
+    gamePk, homeTeamId: homeTeamId as number | null, awayTeamId: awayTeamId as number | null,
+    providerSeason: '2026' as string | null, rawGameType: 'R' as string | null,
+    officialDate, scheduledStart, status, doubleHeader: 'N', gameNumber: 1, rescheduledFromGamePk: null,
+    acquisition: isS9 ? { ...receiptS9 } : undefined,
+  });
+  const finalStatus = { ...EARLY_STATUS, detailedState: 'Final' };
+  const final = provider(1001, finalStatus, priorDay, `${priorDay}T15:00:00Z`);
+  const early = provider(EARLY_PK, { ...EARLY_STATUS }, priorDay, `${priorDay}T17:00:00Z`);
+  const target = provider(targetGamePk, finalStatus, targetDay, targetStart);
+  const other = { ...final, gamePk: 999, homeTeamId: 200, awayTeamId: 201 };
+  const toSlot = (r: typeof early, status: string) => ({
+    gamePk: r.gamePk, homeTeamId: r.homeTeamId, awayTeamId: r.awayTeamId,
+    sourceSeason: r.providerSeason === null ? null : Number(r.providerSeason), rawGameType: r.rawGameType,
+    officialDate: r.officialDate, scheduledStart: r.scheduledStart, status, scheduleSource: projectionPath,
+    acquiredAt: acquiredAt as string | null, providerObservationTime: null, providerSequence: null,
+    doubleHeader: r.doubleHeader, gameNumber: r.gameNumber, rescheduledFromGamePk: r.rescheduledFromGamePk,
+  });
+  const earlySlot = toSlot(early, 'UNKNOWN');
+  const finalSlot = toSlot(final, 'FINAL');
+  const targetSlot = toSlot(target, 'FINAL');
+  const outcome = { ...priorGame({ gamePk: final.gamePk, day: priorDay, homeScore: 5, awayScore: 3 }).outcome,
+    homeTeamId, awayTeamId, teamScoresByTeamId: null };
+  const schedules = [finalSlot, earlySlot, targetSlot];
+  const outcomes = [outcome];
+  const rawRows = [other, final, early, target];
+  const collection = { contractVersion: MLB_OPERATIONAL_TEAM_GAME_EVIDENCE_V1, targetGamePk,
+    targetHomeTeamId: homeTeamId, targetAwayTeamId: awayTeamId, intendedTeamId, season: 2026,
+    seasonSource: 'PROVIDER_METADATA', scheduledStart: targetStart, cutoff, acquisitionMode: 'HISTORICAL_RECONSTRUCTION',
+    scheduleQueryScope: query, expectedGameCount: null, scheduleSource: projectionPath, scheduleAcquiredAt: acquiredAt,
+    schedule: schedules, outcomes };
+  const projection = isS9 ? { phase, observations: rawRows, fullResponseStatus: 200, fullResponseUrl: url,
+    acquiredAt, fullResponseBytes: body.bytes, fullResponseSha256: body.sha256, fullResponseParams: params }
+    : { phase, observations: rawRows, recordType: 'scheduleAllowlistedOriginalProjection', acquisition, fullResponse: body };
+  const scheduleReferences = rawRows.slice(1).map((raw, i) => ({
+    raw, index: i + 1, array: 'observations', retainedProjectionOnly: true, artifact: projectionPath,
+  }));
+  const cell = { collection, scheduleReferences,
+    source: { artifact: acquisitionPath, receiptOrAcquiredAt: acquiredAt, url, bodySha256: body.sha256 } };
+  return { source, projectionPath, acquisitionPath, acquisition, projection, ledger: isS9 ? ledgerS9 : ledgerS11R,
+    primary: { primary: [cell], supplementary: cell }, cell, early, earlySlot, final, finalSlot, toSlot,
+    rawRows, schedules, outcomes, outcome, cutoff, acquiredAt, priorDay,
+    selection: { targetGamePk, intendedTeamId, gameTypePolicy: UNRESTRICTED } };
+}
+
+type Fixture = ReturnType<typeof retainedFixture>;
+
+function fixtureBytes(f: Fixture): MLBRetainedPrimaryTeamHistoryBytesV1 {
+  const json = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
+  return { primaryInputs: json(f.primary), scheduleProjection: json(f.projection), scheduleAcquisition: json(f.ledger) };
+}
+
+function fixturePin(path: string, bytes: Uint8Array) {
+  return Object.freeze({ path, bytes: bytes.byteLength, sha256: createHash('sha256').update(bytes).digest('hex') });
+}
+
+function pinFixture(f: Fixture, bytes = fixtureBytes(f), other = retainedFixture(f.source === 'S9' ? 'S11R' : 'S9')) {
+  const sources = [f, other].map((fixture) => {
+    const b = fixture === f ? bytes : fixtureBytes(fixture);
+    return [fixture.source, Object.freeze({ projection: fixturePin(fixture.projectionPath, b.scheduleProjection),
+      acquisition: fixturePin(fixture.acquisitionPath, b.scheduleAcquisition) })] as const;
+  });
+  const pins = Object.freeze({ primaryInputs: fixturePin(INPUT_PATH, bytes.primaryInputs), ...Object.fromEntries(sources) });
+  vi.resetModules();
+  vi.doMock(PIN_MODULE, () => ({ MLB_RETAINED_PRIMARY_ARTIFACT_PINS_V1: pins }));
+  return bytes;
+}
+
+async function evaluateFixture(f: Fixture) {
+  const result = await aggregateMLBRetainedPrimaryTeamHistoryV1(pinFixture(f), f.selection);
+  if (result.status !== 'EVALUATED') throw new Error('Expected an authenticated fixture to reach the validator');
+  return result;
+}
+
+describe('retained-primary contract with substituted immutable fixture pins only', () => {
+  afterEach(() => {
+    vi.doUnmock(PIN_MODULE);
+    vi.resetModules();
+  });
+
+  it('excludes exactly one authenticated schedule slot without altering the original validator', async () => {
+    const f = retainedFixture();
+    const { aggregation, validation } = await evaluateFixture(f);
+    const independentlyValidated = validateMLBOperationalTeamGameCollectionV1({ ...f.cell.collection,
+      cutoff: new Date(f.cutoff), scheduledStart: new Date(f.cell.collection.scheduledStart),
+      scheduleAcquiredAt: new Date(f.acquiredAt), schedule: f.schedules.map((r) => ({ ...r,
+        scheduledStart: r.scheduledStart === null ? null : new Date(r.scheduledStart), acquiredAt: new Date(f.acquiredAt),
+      })),
+    });
+    expect(validation).toEqual(independentlyValidated);
+    expect(validation.reconciliationStatus).toBe('MISSING_REQUIRED_OBSERVATIONS');
+    expect(validation.missingRequiredOutcomeGameIds).toEqual([EARLY_PK]);
+    // The locked internallyReconciled boolean means absence of errors, not
+    // absence of missing-required-outcome warnings.
+    expect(validation.internallyReconciled).toBe(true);
+    expect(validation.teamSideIdentity.fullyVerified).toBe(false);
+    expect(aggregation.reconciliation).toMatchObject({ status: validation.reconciliationStatus,
+      internallyReconciled: validation.internallyReconciled, teamSideIdentityFullyVerified: validation.teamSideIdentity.fullyVerified });
+    expect(aggregation.validatorDiagnostics).toEqual(validation.diagnostics);
+    expect(aggregation.populationReconciliation).toMatchObject({ scopedStatus: 'RECONCILED',
+      validatorReconciliationStatus: validation.reconciliationStatus, rawScheduleObservationCount: 3,
+      rawOutcomeObservationCount: 1, unaccountedObservationCount: 0 });
+    expect(aggregation.aggregationStatus).toBe('COMPUTED');
+    expect(aggregation.includedGameIds).toEqual([1001]);
+    expect(aggregation.aggregate?.sampleSize).toBe(1);
+    const entry = ledgerFor(aggregation, EARLY_PK);
+    const bytes = fixtureBytes(f);
+    expect(entry).toMatchObject({ classification: 'POSITIVE_EXCLUSION', reason: EARLY_REASON,
+      retainedScheduleObservationIndex: 1, retainedOutcomeObservationIndex: null, retainedForAggregation: false,
+      observations: [{ kind: 'SCHEDULE', index: 1 }],
+    });
+    expect(entry?.validatorDiagnosticCodes).toContain('MISSING_REQUIRED_OUTCOME_OBSERVATION');
+    expect(entry?.completedEarlyEvidence).toEqual({
+      kind: 'AUTHENTICATED_RETAINED_SCHEDULE_PROJECTION', identityBasis: 'PROVIDER_SCHEDULE_ROW_VERIFIED_AGAINST_RETAINED_ARTIFACT',
+      source: 'S9', primaryInputs: fixturePin(INPUT_PATH, bytes.primaryInputs),
+      scheduleProjection: fixturePin(f.projectionPath, bytes.scheduleProjection),
+      scheduleAcquisition: fixturePin(f.acquisitionPath, bytes.scheduleAcquisition), retainedProjectionIndex: 2,
+      collectionScheduleIndex: 1, targetGamePk: 822835, intendedTeamId: 141, cutoffEpochMs: Date.parse(f.cutoff),
+      excludedGamePk: EARLY_PK, homeTeamId: 141, awayTeamId: 115, sourceSeason: 2026, rawGameType: 'R',
+      officialDate: f.priorDay, scheduledStartEpochMs: Date.parse(`${f.priorDay}T17:00:00Z`), normalizedScheduleStatus: 'UNKNOWN',
+      ...EARLY_STATUS, endpoint: '/api/v1/schedule', requestUrl: f.acquisition.url, httpStatus: 200,
+      receiptOrAcquiredAtEpochMs: Date.parse(f.acquiredAt),
+    });
+    expect(Object.isFrozen(entry?.completedEarlyEvidence)).toBe(true);
+    expect(Object.isFrozen(entry?.completedEarlyEvidence?.scheduleProjection)).toBe(true);
+    expect(aggregation.sourceEvidenceReferences.find((r) => r.gamePk === EARLY_PK)).toMatchObject({
+      included: false, outcomeSource: null, outcomeAcquiredAtEpochMs: null, completedEarlyEvidence: entry?.completedEarlyEvidence,
+    });
+    expect(validation.records.find((r) => r.gamePk === EARLY_PK)).toMatchObject({
+      status: 'UNKNOWN', hasOutcomeObservation: false, completedAtEpochMs: null, homeScore: null, awayScore: null,
+    });
+    expect(aggregation).toMatchObject({ productionActivationAuthorized: false, candidate003Compatibility: 'NOT_ASSERTED',
+      activationStatus: 'NOT_ACTIVATED', featureMaterialization: 'NOT_PERFORMED', canonicalFeatureVector: null,
+      historicalAvailabilityDemonstrated: false, externalScheduleCompleteness: 'NOT_ESTABLISHED' });
+  });
+
+  const contradictions: readonly [string, (f: Fixture) => void, string][] = [
+    ['mismatched gamePk', (f) => { f.earlySlot.gamePk = EARLY_PK + 1; }, PROOF_BLOCK],
+    ['mismatched ordered teams', (f) => { [f.earlySlot.homeTeamId, f.earlySlot.awayTeamId] = [f.earlySlot.awayTeamId, f.earlySlot.homeTeamId]; }, PROOF_BLOCK],
+    ['missing provider identity', (f) => { f.early.awayTeamId = null; }, PROOF_BLOCK],
+    ['missing source season', (f) => { f.early.providerSeason = null; f.earlySlot.sourceSeason = null; }, 'MISSING_SOURCE_SEASON'],
+    ['unsupported source season', (f) => { f.early.providerSeason = '2025'; f.earlySlot.sourceSeason = 2025; }, 'CONFLICTING_SOURCE_SEASON'],
+    ['absent raw game type', (f) => { f.early.rawGameType = null; f.earlySlot.rawGameType = null; }, 'MISSING_RAW_GAME_TYPE'],
+    ['missing row acquisition provenance', (f) => { f.early.acquisition = undefined; }, PROOF_BLOCK],
+    ['contradictory slot acquisition provenance', (f) => { f.earlySlot.acquiredAt = null; }, 'STRUCTURAL_ERROR_IN_REQUIRED_EVIDENCE'],
+    ['malformed official date', (f) => { f.early.officialDate = '2026-02-30'; f.earlySlot.officialDate = '2026-02-30'; }, PROOF_BLOCK],
+    ['start after cutoff', (f) => { f.early.scheduledStart = '2026-04-01T12:00:00Z'; f.earlySlot.scheduledStart = f.early.scheduledStart; }, PROOF_BLOCK],
+    ['start at cutoff', (f) => { f.early.scheduledStart = f.cutoff; f.earlySlot.scheduledStart = f.cutoff; }, PROOF_BLOCK],
+    ['null start', (f) => { f.early.scheduledStart = null; f.earlySlot.scheduledStart = null; }, 'MISSING_SCHEDULED_START'],
+    ['invalid start', (f) => { f.early.scheduledStart = '2026-03-31'; f.earlySlot.scheduledStart = f.early.scheduledStart; }, 'STRUCTURAL_ERROR_IN_REQUIRED_EVIDENCE'],
+    ['conflicting raw status', (f) => { f.early.status.codedGameState = 'D'; }, PROOF_BLOCK],
+    ['absent raw detail', (f) => { delete f.early.status.detailedState; }, 'MISSING_REQUIRED_OUTCOME_OBSERVATION'],
+    ['normalized terminal override', (f) => { f.earlySlot.status = 'CANCELLED'; }, PROOF_BLOCK],
+    ['representation mismatch', (f) => { f.earlySlot.gameNumber = 2; }, PROOF_BLOCK],
+    ['wrong retained index', (f) => { f.cell.scheduleReferences.splice(1, 1, { ...f.cell.scheduleReferences[1], index: 0 }); }, PROOF_BLOCK],
+    ['contradictory outcome', (f) => { f.outcomes.push({ ...f.outcome, gamePk: EARLY_PK }); }, 'CONTRADICTORY_SCHEDULE_OUTCOME_STATUS'],
+    ['any supplied outcome', (f) => { f.outcomes.push({ ...f.outcome, gamePk: EARLY_PK, status: 'UNKNOWN',
+      completedAt: null, completedAtSource: null, homeScore: null, awayScore: null, innings: null, inningsMeasurementSource: null }); }, PROOF_BLOCK],
+    ['duplicate outcomes', (f) => { f.outcomes.push({ ...f.outcome, gamePk: EARLY_PK }, { ...f.outcome, gamePk: EARLY_PK }); }, 'DUPLICATE_OR_CONFLICTING_GAME_IDS'],
+  ];
+  it.each(contradictions)('blocks %s even with fixture-authenticated bytes', async (_label, change, code) => {
+    const f = retainedFixture();
+    change(f);
+    const { aggregation, validation } = await evaluateFixture(f);
+    expect(aggregation.reconciliation.status).toBe(validation.reconciliationStatus);
+    expect(aggregation.validatorDiagnostics).toEqual(validation.diagnostics);
+    expect(aggregation.aggregationStatus).toBe('BLOCKED');
+    expect(aggregation.aggregate).toBeNull();
+    expect(aggregation.populationReconciliation.unaccountedObservationCount).toBe(0);
+    expect(aggregation.blockedReasons).toContainEqual(expect.objectContaining({ code }));
+    expect(aggregation.excludedGameIds.some((r) => r.reason === EARLY_REASON)).toBe(false);
+  });
+
+  it('does not clear an unrelated missing required outcome', async () => {
+    const f = retainedFixture();
+    f.outcomes.pop();
+    const { aggregation, validation } = await evaluateFixture(f);
+    expect(validation.missingRequiredOutcomeGameIds).toEqual([1001, EARLY_PK]);
+    expect(ledgerFor(aggregation, EARLY_PK)?.reason).toBe(EARLY_REASON);
+    expect(ledgerFor(aggregation, 1001)?.reason).toBe('MISSING_REQUIRED_OUTCOME_OBSERVATION');
+    expect(aggregation.aggregate).toBeNull();
+    expect(aggregation.blockedReasons).toContainEqual(expect.objectContaining({ code: 'MISSING_REQUIRED_OBSERVATION_POPULATION' }));
+  });
+
+  it('cannot use a schedule received before the purported Completed Early game started', async () => {
+    const f = retainedFixture('S9', '2026-03-31T16:30:00.000Z');
+    const { aggregation } = await evaluateFixture(f);
+    expect(aggregation.aggregationStatus).toBe('BLOCKED');
+    expect(aggregation.blockedReasons).toContainEqual(expect.objectContaining({ gamePk: EARLY_PK, code: PROOF_BLOCK }));
+    expect(ledgerFor(aggregation, EARLY_PK)?.completedEarlyEvidence).toBeUndefined();
+  });
+
+  it('keeps both April 5 representations of 824460 unresolved', async () => {
+    const f = retainedFixture('S11R');
+    const finalStatus = { detailedState: 'Final', codedGameState: 'F', abstractGameState: 'Final' };
+    const postponed = { ...f.final, gamePk: 824460, homeTeamId: 114, awayTeamId: 112,
+      scheduledStart: '2026-04-04T23:15:00Z', status: { detailedState: 'Postponed', codedGameState: 'D', abstractGameState: 'Final' } };
+    const final = { ...postponed, scheduledStart: '2026-04-05T17:15:00Z', doubleHeader: 'Y', gameNumber: 2, status: finalStatus };
+    f.rawRows.splice(1, 1, postponed, final);
+    f.schedules.splice(0, 1, f.toSlot(postponed, 'POSTPONED'), f.toSlot(final, 'FINAL'));
+    f.cell.scheduleReferences.splice(0, 3, ...f.rawRows.slice(1).map((raw, i) => ({
+      raw, index: i + 1, array: 'observations', retainedProjectionOnly: true, artifact: f.projectionPath,
+    })));
+    f.outcomes.splice(0, 1, { ...f.outcome, gamePk: 824460, homeTeamId: 114, awayTeamId: 112 });
+    const bytes = fixtureBytes(f);
+    pinFixture(f, bytes);
+    const result = await aggregateMLBRetainedPrimaryTeamHistoryV1(bytes, f.selection);
+    if (result.status !== 'EVALUATED') throw new Error('Expected authenticated duplicate fixture');
+    expect(result.aggregation.aggregationStatus).toBe('BLOCKED');
+    expect(result.aggregation.aggregate).toBeNull();
+    expect(result.aggregation.blockedReasons).toContainEqual(expect.objectContaining({ gamePk: 824460,
+      code: 'DUPLICATE_GAME_PK_UNRESOLVED_PROVIDER_ORDER' }));
+    expect(ledgerFor(result.aggregation, 824460)?.observations).toEqual([
+      expect.objectContaining({ kind: 'SCHEDULE', index: 0 }), expect.objectContaining({ kind: 'SCHEDULE', index: 1 }),
+      expect.objectContaining({ kind: 'OUTCOME', index: 0 }),
+    ]);
+    f.schedules.splice(0, 1);
+    expect(await aggregateMLBRetainedPrimaryTeamHistoryV1({ ...bytes, primaryInputs: fixtureBytes(f).primaryInputs }, f.selection)).toEqual(rejection);
+  });
+
+  it.each(['primaryInputs', 'scheduleProjection', 'scheduleAcquisition'] as const)('rejects same-length tampering of %s', async (key) => {
+    const f = retainedFixture();
+    const bytes = pinFixture(f);
+    const tampered = new Uint8Array(bytes[key]);
+    tampered[tampered.length - 1] ^= 1;
+    expect(await aggregateMLBRetainedPrimaryTeamHistoryV1({ ...bytes, [key]: tampered }, f.selection)).toEqual(rejection);
+  });
+
+  it('rejects mixed artifact pairs, unknown scope and every non-C selection', async () => {
+    const f = retainedFixture();
+    const other = retainedFixture('S11R');
+    const bytes = pinFixture(f, fixtureBytes(f), other);
+    for (const envelope of [{ ...bytes, scheduleAcquisition: fixtureBytes(other).scheduleAcquisition },
+      { ...bytes, scheduleProjection: fixtureBytes(other).scheduleProjection }]) {
+      expect(await aggregateMLBRetainedPrimaryTeamHistoryV1(envelope, f.selection)).toEqual(rejection);
+    }
+    for (const selection of [{ ...f.selection, intendedTeamId: 999 }, { ...f.selection, targetGamePk: 999 },
+      { ...f.selection, gameTypePolicy: R_ONLY }, { ...f.selection, gameTypePolicy: R_AND_S }]) {
+      expect(await aggregateMLBRetainedPrimaryTeamHistoryV1(bytes, selection as typeof f.selection)).toEqual(rejection);
+    }
+  });
+
+  it.each([
+    ['ambiguous primary selection', (f: Fixture) => { f.primary.primary.push(f.cell); }],
+    ['supplementary-only collection', (f: Fixture) => { f.primary.primary.pop(); }],
+    ['removed required schedule slot', (f: Fixture) => { f.schedules.splice(0, 1); }],
+    ['caller removes required schedule slot and its reference', (f: Fixture) => { f.schedules.splice(0, 1); f.cell.scheduleReferences.splice(0, 1); }],
+    ['genuine prospective selected collection', (f: Fixture) => { f.cell.collection.acquisitionMode = 'GENUINE_PROSPECTIVE'; }],
+    ['acquisition HTTP failure', (f: Fixture) => { f.acquisition.httpStatus = 503; }],
+  ] as const)('rejects authenticated but out-of-scope inputs: %s', async (_label, change) => {
+    const f = retainedFixture('S11R');
+    change(f);
+    expect(await aggregateMLBRetainedPrimaryTeamHistoryV1(pinFixture(f), f.selection)).toEqual(rejection);
+  });
+
+  it('rejects the reduced-projection format even with test-substituted pins', async () => {
+    const f = retainedFixture('S11R');
+    if (!('recordType' in f.projection)) throw new Error('Expected the S11R format');
+    f.projection.recordType = 'scheduleMerged';
+    expect(await aggregateMLBRetainedPrimaryTeamHistoryV1(pinFixture(f), f.selection)).toEqual(rejection);
   });
 });

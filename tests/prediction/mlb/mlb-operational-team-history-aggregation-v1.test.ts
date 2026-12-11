@@ -4,6 +4,7 @@ import * as historicalAggregator from '@/lib/backtesting/mlb/live-history/team-a
 import { aggregateTeamHistory } from '@/lib/backtesting/mlb/live-history/team-aggregator';
 import {
   aggregateMLBOperationalTeamHistoryV1,
+  aggregateMLBRetainedPrimaryTeamHistoryV1,
   type MLBOperationalTeamHistoryAggregationInputV1,
   type MLBOperationalTeamHistoryAggregationResultV1,
   type MLBOperationalTeamHistoryExclusionV1,
@@ -14,6 +15,30 @@ import {
   type MLBOperationalTeamGameOutcomeObservationV1,
   type MLBOperationalTeamGameScheduleEntryV1,
 } from '@/prediction/mlb/mlb-operational-team-game-evidence-v1';
+import { MLB_RETAINED_PRIMARY_ARTIFACT_PINS_V1 } from '@/prediction/mlb/mlb-operational-team-history-retained-schedule-pins-v1';
+
+describe('unsubstituted retained-primary production pins', () => {
+  it('ships the five reviewed immutable artifact identities', () => {
+    const { primaryInputs, S9, S11R } = MLB_RETAINED_PRIMARY_ARTIFACT_PINS_V1;
+    const pins = [primaryInputs, S9.projection, S9.acquisition, S11R.projection, S11R.acquisition];
+    expect(pins.map(({ path, bytes, sha256 }) => [path, bytes, sha256])).toEqual([
+      ['P5F-C7B-S5B-S14R/inputs.json', 3032935, 'c020d2593e2ec7dea227f887f99e67a602b4c74409c784a071ba90007c8f4a71'],
+      ['P5F-C7B-S5B-S9/schedule-observations.json', 1608074, 'b6839808950bfd6b88d3721b7304f594fe319a223a83f90eb9d9b0fd5829c21d'],
+      ['P5F-C7B-S5B-S9/schedule-acquisition.json', 1929, 'f1ce708aecca58a82c4a62ad574831d9cecf49f7aeffeb3e7fef53a2466c0ea4'],
+      ['P5F-C7B-S5B-S11R/schedule-allowlisted.json', 279462, '57dfb7ae5e31ad1c1c7abd8ac663012d0143e97830a69e24ce2e7278cf99e242'],
+      ['P5F-C7B-S5B-S11R/schedule-attempt-ledger.json', 2135, '0006e9ec43794bc06e1f5cb9b0930a98901c429d478a3e678b56df3c74b8708a'],
+    ]);
+    expect([MLB_RETAINED_PRIMARY_ARTIFACT_PINS_V1, S9, S11R, ...pins].every(Object.isFrozen)).toBe(true);
+  });
+
+  it('does not evaluate a forged production-sized envelope or accept asserted trust anchors', async () => {
+    const envelope = { primaryInputs: new Uint8Array(3032935), scheduleProjection: new Uint8Array(1608074),
+      scheduleAcquisition: new Uint8Array(1929), trustAnchors: 'caller supplied', verifiedContext: new Map() };
+    expect(await aggregateMLBRetainedPrimaryTeamHistoryV1(envelope, {
+      targetGamePk: 822835, intendedTeamId: 141, gameTypePolicy: 'UNRESTRICTED_HISTORICAL_EXPERIMENT',
+    })).toEqual({ status: 'REJECTED', code: 'UNVERIFIED_HISTORICAL_SCHEDULE_EVIDENCE' });
+  });
+});
 
 const HOME = 110;
 const AWAY = 111;

@@ -76,6 +76,16 @@ import {
   type MLBOperationalTeamGameEvidenceRecordV1,
   type MLBOperationalTeamGameReconciliationStatus,
 } from './mlb-operational-team-game-evidence-v1';
+import type {
+  MLBHistoricalCompletedEarlyEvidenceReferenceV1,
+  MLBRetainedPrimaryTeamHistoryBytesV1,
+  MLBRetainedPrimaryTeamHistorySelectionV1,
+} from './mlb-operational-team-history-retained-schedule-v1';
+export type {
+  MLBHistoricalCompletedEarlyEvidenceReferenceV1,
+  MLBRetainedPrimaryTeamHistoryBytesV1,
+  MLBRetainedPrimaryTeamHistorySelectionV1,
+} from './mlb-operational-team-history-retained-schedule-v1';
 
 export const MLB_OPERATIONAL_TEAM_HISTORY_AGGREGATION_V1 =
   'mlb-operational-team-history-aggregation-v1' as const;
@@ -179,6 +189,7 @@ export type MLBOperationalTeamHistoryExclusionReasonV1 =
   | 'TIED_SCORE_EXCLUDED_BY_EXISTING_AGGREGATOR'
   | 'UNSUPPORTED_COMPLETION_SOURCE'
   | 'HISTORICALLY_EXCLUDED_NON_FINAL_STATUS'
+  | 'HISTORICALLY_EXCLUDED_AUTHENTICATED_COMPLETED_EARLY'
   | 'CONFLICTING_DUPLICATE_GAME_IDENTITY'
   | 'DUPLICATE_GAME_PK_UNRESOLVED_PROVIDER_ORDER'
   | 'UNEXPECTED_OUTCOME_OBSERVATION'
@@ -213,6 +224,7 @@ export interface MLBOperationalTeamHistoryPopulationObservationV1 {
   readonly reason: string | null;
   readonly retainedForAggregation: boolean;
   readonly validatorDiagnosticCodes: readonly string[];
+  readonly completedEarlyEvidence?: MLBHistoricalCompletedEarlyEvidenceReferenceV1;
   readonly rescheduledFromGamePk: number | null;
   readonly doubleHeader: string | null;
   readonly gameNumber: number | null;
@@ -269,6 +281,7 @@ export type MLBOperationalTeamHistoryBlockCodeV1 =
   | 'POST_CUTOFF_PROSPECTIVE_OBSERVATION'
   | 'COMPLETION_SOURCE_NOT_LAST_COMPLETED_PLAY_END'
   | 'COLLECTION_SCHEDULE_ACQUISITION_NOT_PRE_CUTOFF_AVAILABILITY'
+  | 'UNVERIFIED_HISTORICAL_SCHEDULE_EVIDENCE'
   | 'AGGREGATOR_POPULATION_MISMATCH';
 
 export interface MLBOperationalTeamHistoryBlockReasonV1 {
@@ -286,6 +299,7 @@ export interface MLBOperationalTeamHistorySourceReferenceV1 {
   readonly scheduleAcquiredAtEpochMs: number | null;
   readonly outcomeAcquiredAtEpochMs: number | null;
   readonly inningsMeasurementSource: string | null;
+  readonly completedEarlyEvidence?: MLBHistoricalCompletedEarlyEvidenceReferenceV1;
 }
 
 export interface MLBOperationalTeamHistoryTeamContextV1 {
@@ -312,6 +326,12 @@ export interface MLBOperationalTeamHistoryAggregationInputV1 {
   readonly collection: MLBOperationalTeamGameCollectionInputV1;
   readonly gameTypePolicy: MLBOperationalTeamHistoryGameTypePolicyV1;
 }
+
+export type MLBRetainedPrimaryTeamHistoryResultV1 = Readonly<
+  | { status: 'REJECTED'; code: 'UNVERIFIED_HISTORICAL_SCHEDULE_EVIDENCE' }
+  | { status: 'EVALUATED'; aggregation: MLBOperationalTeamHistoryAggregationResultV1;
+      validation: MLBOperationalTeamGameCollectionResultV1 }
+>;
 
 export interface MLBOperationalTeamHistoryAggregationResultV1 {
   readonly contractVersion: MLBOperationalTeamHistoryAggregationContractVersion;
@@ -638,6 +658,7 @@ interface RetainedGameClassification {
   readonly candidate: AggregatableCandidate | null;
   readonly exclusion: MLBOperationalTeamHistoryExclusionV1 | null;
   readonly block: MLBOperationalTeamHistoryBlockReasonV1 | null;
+  readonly completedEarlyEvidence?: MLBHistoricalCompletedEarlyEvidenceReferenceV1;
 }
 
 function classifyRetainedGame(parameters: {
@@ -649,6 +670,7 @@ function classifyRetainedGame(parameters: {
   readonly diagnostics: readonly MLBOperationalTeamGameDiagnostic[];
   readonly requiredOutcomeMissing: boolean;
   readonly outcomeStatus: unknown;
+  readonly retainedScheduleBinding?: MLBHistoricalCompletedEarlyEvidenceReferenceV1 | null;
 }): RetainedGameClassification {
   const {
     record,
@@ -659,6 +681,7 @@ function classifyRetainedGame(parameters: {
     diagnostics,
     requiredOutcomeMissing,
     outcomeStatus,
+    retainedScheduleBinding,
   } = parameters;
 
   const positive = (
@@ -715,6 +738,34 @@ function classifyRetainedGame(parameters: {
       'CONTRADICTORY_SCHEDULE_OUTCOME_STATUS', 'CONTRADICTORY_SCHEDULE_OUTCOME_STATUS',
       `Game ${record.gamePk} lacks an outcome status consistent with its declared schedule status.`,
     );
+  }
+  // Check retained bindings before any ordinary terminal, future or unrelated shortcut.
+  if (retainedScheduleBinding !== undefined) {
+    if (record.rawGameType === null) {
+      return unresolved('MISSING_RAW_GAME_TYPE', 'MISSING_RAW_GAME_TYPE',
+        `Game ${record.gamePk} has no raw gameType.`);
+    }
+    if (record.scheduledStartEpochMs === null) {
+      return unresolved('MISSING_SCHEDULED_START', 'MISSING_SCHEDULED_START',
+        `Game ${record.gamePk} has no scheduled start.`);
+    }
+    if (retainedScheduleBinding !== null && historical && isUnrestrictedGameTypePolicy(policy) &&
+        requiredOutcomeMissing && !record.hasOutcomeObservation && !record.isTargetGame &&
+        record.isRelevantToIntendedTeam && scheduleStatus === 'UNKNOWN' &&
+        record.gamePk === retainedScheduleBinding.excludedGamePk && intendedTeamId === retainedScheduleBinding.intendedTeamId &&
+        record.homeTeamId === retainedScheduleBinding.homeTeamId && record.awayTeamId === retainedScheduleBinding.awayTeamId &&
+        record.sourceSeason === retainedScheduleBinding.sourceSeason && record.rawGameType === retainedScheduleBinding.rawGameType &&
+        record.officialDate === retainedScheduleBinding.officialDate && record.scheduleSource === retainedScheduleBinding.scheduleProjection.path &&
+        record.scheduledStartEpochMs === retainedScheduleBinding.scheduledStartEpochMs &&
+        record.scheduleAcquiredAtEpochMs === retainedScheduleBinding.receiptOrAcquiredAtEpochMs &&
+        cutoffEpochMs === retainedScheduleBinding.cutoffEpochMs) {
+      return {
+        ...positive('HISTORICALLY_EXCLUDED_AUTHENTICATED_COMPLETED_EARLY'),
+        completedEarlyEvidence: retainedScheduleBinding,
+      };
+    }
+    return unresolved('UNVERIFIED_HISTORICAL_SCHEDULE_EVIDENCE', 'UNVERIFIED_HISTORICAL_SCHEDULE_EVIDENCE',
+      `Game ${record.gamePk} has no qualifying retained schedule binding for its original slot.`);
   }
   if (!record.isRelevantToIntendedTeam) {
     if (
@@ -876,6 +927,7 @@ function makeLedgerEntry(
   reason: string | null,
   diagnostics: readonly MLBOperationalTeamGameDiagnostic[],
   record: MLBOperationalTeamGameEvidenceRecordV1 | null = null,
+  completedEarlyEvidence?: MLBHistoricalCompletedEarlyEvidenceReferenceV1,
 ): MLBOperationalTeamHistoryPopulationObservationV1 {
   const retained = classification !== 'UNRESOLVED_EVIDENCE_DEFECT';
   return {
@@ -890,6 +942,7 @@ function makeLedgerEntry(
     reason,
     retainedForAggregation: classification === 'VALIDATED_CANDIDATE',
     validatorDiagnosticCodes: Array.from(new Set(diagnostics.map(({ code }) => code))).sort(),
+    ...(completedEarlyEvidence === undefined ? {} : { completedEarlyEvidence }),
     rescheduledFromGamePk: record?.rescheduledFromGamePk ?? null,
     doubleHeader: record?.doubleHeader ?? null,
     gameNumber: record?.gameNumber ?? null,
@@ -911,6 +964,7 @@ function reconcilePopulation(parameters: {
   readonly cutoffEpochMs: number;
   readonly acquisitionMode: MLBOperationalEvidenceMode;
   readonly intendedTeamId: number;
+  readonly retainedScheduleBindings?: ReadonlyMap<number, MLBHistoricalCompletedEarlyEvidenceReferenceV1 | null>;
 }): ReconcilePopulationResult {
   const { collection, validation } = parameters;
   const schedules: readonly unknown[] = Array.isArray(collection.schedule) ? collection.schedule : [];
@@ -924,6 +978,14 @@ function reconcilePopulation(parameters: {
   }
   // Only the group with exactly one raw schedule slot can use a normalized record.
   const recordsByPk = new Map(validation.records.map((record) => [record.gamePk, record]));
+  const ambiguousRecords = new Set<number>();
+  if (parameters.retainedScheduleBindings !== undefined) {
+    const seen = new Set<number>();
+    for (const { gamePk } of validation.records) {
+      if (seen.has(gamePk)) ambiguousRecords.add(gamePk);
+      seen.add(gamePk);
+    }
+  }
   const requiredMissing = new Set(validation.missingRequiredOutcomeGameIds);
   const ledgerEntries: MLBOperationalTeamHistoryPopulationObservationV1[] = [];
   const candidates: AggregatableCandidate[] = [];
@@ -973,7 +1035,7 @@ function reconcilePopulation(parameters: {
       continue;
     }
     const record = recordsByPk.get(gamePk);
-    if (record === undefined || record.hasOutcomeObservation !== (outcomeIndexes.length === 1)) {
+    if (record === undefined || ambiguousRecords.has(gamePk) || record.hasOutcomeObservation !== (outcomeIndexes.length === 1)) {
       blockGroup('UNRESOLVED_POPULATION_MEMBERSHIP', 'STRUCTURAL_ERROR_IN_REQUIRED_EVIDENCE',
         `Game ${gamePk} has no unambiguous validated schedule/outcome pair.`, null);
       exclusions.push({ gamePk, reason: 'UNRESOLVED_POPULATION_MEMBERSHIP' });
@@ -984,8 +1046,9 @@ function reconcilePopulation(parameters: {
       ...parameters, record, diagnostics,
       requiredOutcomeMissing: requiredMissing.has(gamePk),
       outcomeStatus: isPlainObject(rawOutcome) ? rawOutcome.status : null,
+      retainedScheduleBinding: parameters.retainedScheduleBindings?.get(scheduleIndexes[0]),
     });
-    ledgerEntries.push(makeLedgerEntry(group, classified.classification, classified.reason, diagnostics, record));
+    ledgerEntries.push(makeLedgerEntry(group, classified.classification, classified.reason, diagnostics, record, classified.completedEarlyEvidence));
     if (classified.candidate !== null) candidates.push(classified.candidate);
     if (classified.exclusion !== null) exclusions.push(classified.exclusion);
     if (classified.block !== null) blocks.push(classified.block);
@@ -1098,6 +1161,7 @@ function collectCollectionBlocks(
     entry.classification === 'POSITIVE_EXCLUSION' && (
       entry.reason === 'GAME_TYPE_POLICY_EXCLUSION' ||
       entry.reason === 'HISTORICALLY_EXCLUDED_NON_FINAL_STATUS' ||
+      (entry.reason === 'HISTORICALLY_EXCLUDED_AUTHENTICATED_COMPLETED_EARLY' && entry.completedEarlyEvidence !== undefined) ||
       entry.reason === 'NOT_RELEVANT_TO_INTENDED_TEAM'
     ) ? [entry.gamePk] : [],
   ));
@@ -1127,12 +1191,17 @@ function collectCollectionBlocks(
 function buildReferences(
   records: readonly MLBOperationalTeamGameEvidenceRecordV1[],
   includedGamePks: ReadonlySet<number>,
+  ledger: readonly MLBOperationalTeamHistoryPopulationObservationV1[],
 ): readonly MLBOperationalTeamHistorySourceReferenceV1[] {
+  const evidenceByGamePk = new Map(ledger.flatMap(({ gamePk, completedEarlyEvidence }) =>
+    gamePk === null || completedEarlyEvidence === undefined ? [] : [[gamePk, completedEarlyEvidence] as const],
+  ));
   return deepFreeze(
     [...records]
       .sort((left, right) => left.gamePk - right.gamePk)
-      .map((record) =>
-        Object.freeze({
+      .map((record) => {
+        const completedEarlyEvidence = evidenceByGamePk.get(record.gamePk);
+        return Object.freeze({
           gamePk: record.gamePk,
           included: includedGamePks.has(record.gamePk),
           scheduleSource: record.scheduleSource,
@@ -1140,8 +1209,9 @@ function buildReferences(
           scheduleAcquiredAtEpochMs: record.scheduleAcquiredAtEpochMs,
           outcomeAcquiredAtEpochMs: record.outcomeAcquiredAtEpochMs,
           inningsMeasurementSource: record.inningsMeasurementSource,
-        }),
-      ),
+          ...(completedEarlyEvidence === undefined ? {} : { completedEarlyEvidence }),
+        });
+      }),
   );
 }
 
@@ -1177,6 +1247,7 @@ function buildResult(parameters: {
     : buildReferences(
         validation.records,
         new Set(includedGameIds),
+        populationReconciliation.observations,
       );
 
   const result: MLBOperationalTeamHistoryAggregationResultV1 = {
@@ -1282,6 +1353,32 @@ function blockedResult(parameters: {
 export function aggregateMLBOperationalTeamHistoryV1(
   input: MLBOperationalTeamHistoryAggregationInputV1,
 ): MLBOperationalTeamHistoryAggregationResultV1 {
+  return evaluateTeamHistory(input);
+}
+
+/** Offline retained-primary entry point for the locked historical C diagnostic. */
+export async function aggregateMLBRetainedPrimaryTeamHistoryV1(
+  envelope: MLBRetainedPrimaryTeamHistoryBytesV1,
+  selection: MLBRetainedPrimaryTeamHistorySelectionV1,
+): Promise<MLBRetainedPrimaryTeamHistoryResultV1> {
+  // Keep the retained verifier and its fixed pins off the ordinary adapter path.
+  const { resolveMLBRetainedPrimaryScheduleV1 } = await import('./mlb-operational-team-history-retained-schedule-v1');
+  const resolved = resolveMLBRetainedPrimaryScheduleV1(envelope, selection);
+  if (resolved === null) return Object.freeze({ status: 'REJECTED', code: 'UNVERIFIED_HISTORICAL_SCHEDULE_EVIDENCE' });
+  const validation = validateMLBOperationalTeamGameCollectionV1(resolved.collection);
+  const aggregation = evaluateTeamHistory({
+    collection: resolved.collection, gameTypePolicy: 'UNRESTRICTED_HISTORICAL_EXPERIMENT',
+  }, { validation, bindings: resolved.byScheduleIndex });
+  return Object.freeze({ status: 'EVALUATED', validation, aggregation });
+}
+
+function evaluateTeamHistory(
+  input: { readonly collection: unknown; readonly gameTypePolicy: unknown },
+  retained?: {
+    readonly validation: MLBOperationalTeamGameCollectionResultV1;
+    readonly bindings: ReadonlyMap<number, MLBHistoricalCompletedEarlyEvidenceReferenceV1 | null>;
+  },
+): MLBOperationalTeamHistoryAggregationResultV1 {
   const rawPolicy: unknown = input === null || input === undefined
     ? undefined
     : input.gameTypePolicy;
@@ -1293,8 +1390,8 @@ export function aggregateMLBOperationalTeamHistoryV1(
 
   const groups = isPlainObject(rawCollection) ? buildPopulationGroups(rawCollection) : [];
   // Neither the validator input nor its full verdict are filtered by policy.
-  const validation = isPlainObject(rawCollection)
-    ? validateMLBOperationalTeamGameCollectionV1(rawCollection) : null;
+  const validation = retained?.validation ?? (isPlainObject(rawCollection)
+    ? validateMLBOperationalTeamGameCollectionV1(rawCollection) : null);
   const rejectedLedger = () => buildPopulationReconciliation(
     groups,
     groups.map((group) => makeLedgerEntry(group, 'UNRESOLVED_EVIDENCE_DEFECT', 'COLLECTION_OR_POLICY_REJECTED', [])),
@@ -1450,6 +1547,7 @@ export function aggregateMLBOperationalTeamHistoryV1(
     cutoffEpochMs,
     acquisitionMode,
     intendedTeamId: team.intendedTeamId,
+    retainedScheduleBindings: retained?.bindings,
   });
 
   const prospectiveCollectionBlocks: MLBOperationalTeamHistoryBlockReasonV1[] = [];
