@@ -380,3 +380,42 @@ export async function commitAcquisitionAttempt(
     throw new MLBProspectiveAcquisitionStoreError('READ_BACK_FAILURE', 'committed attempt', error);
   }
 }
+
+// The caller owns the canonical encoding; publish and verify exactly its bytes.
+const maxPopulationPlanBytes = 16 * 1024 * 1024;
+const populationBytesName = (run: Run) => `${run.runId}.population-plan`;
+
+export async function readVerifiedAcquisitionPopulationPlan(
+  options: MLBProspectiveAcquisitionStoreOptions, runInput: Run, expectedDigest: string,
+) {
+  const run = input(runIdSchema, runInput, 'exact population plan run');
+  const populationPlanDigest = input(digest, expectedDigest, 'exact population plan digest');
+  const root = await getRoot(options);
+  await checkClaim(root, run);
+  root.before?.('plan-lock', 'read-back');
+  const lock = await recordRead(root, `${run.runId}.population-lock.json`, planLockSchema, 'INVALID_RECORD');
+  checkIdentity(sameRun(run, lock.value.run) && lock.value.populationPlanDigest === populationPlanDigest,
+    'Exact population-plan lock identity');
+  const bytes = await boundedRead(root, populationBytesName(run), maxPopulationPlanBytes, 'INVALID_RECORD');
+  checkIdentity(bytes.length > 0 && sha256(bytes) === populationPlanDigest, 'Exact population-plan bytes');
+  // A read-back never reconstructs an acknowledgment.
+  return Object.freeze({ bytes, rootIdentity: root.identity, populationPlanDigest, lockSha256: sha256(lock.bytes) });
+}
+
+export async function lockExactAcquisitionPopulationPlan(
+  options: MLBProspectiveAcquisitionStoreOptions, runInput: Run, canonicalBytes: Uint8Array,
+) {
+  const run = input(runIdSchema, runInput, 'exact population plan run');
+  if (!(canonicalBytes instanceof Uint8Array) || canonicalBytes.length === 0 || canonicalBytes.length > maxPopulationPlanBytes) {
+    throw new MLBProspectiveAcquisitionStoreError('INVALID_INPUT', 'exact population plan byte length');
+  }
+  const bytes = Buffer.from(canonicalBytes);
+  const root = await getRoot(options);
+  await checkClaim(root, run);
+  await publish(root, populationBytesName(run), 'plan-lock', bytes);
+  const acknowledgment = await lockAcquisitionPopulationPlan(options, run, sha256(bytes));
+  const verified = await readVerifiedAcquisitionPopulationPlan(options, run, sha256(bytes));
+  checkIdentity(verified.rootIdentity === root.identity && acknowledgment.rootIdentity === root.identity
+    && verified.lockSha256 === acknowledgment.recordSha256 && verified.bytes.equals(bytes), 'Exact plan acknowledgment linkage');
+  return Object.freeze({ ...verified, acknowledgment });
+}
