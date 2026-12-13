@@ -334,3 +334,42 @@ it('preserves the committed clock source and tests byte-for-byte', () => {
     ['tests/prediction/mlb/mlb-genuine-acquisition-clock-contract.test.ts', '2dec79a336771c9068300f54f97009acf6117f8bc06a18224dca189e0013f700'],
   ] as const) expect(sha(readFileSync(new URL(base + file, import.meta.url)))).toBe(digest);
 });
+
+// Deferred F6: the original observed rollback precedes the unbound event.
+function assertRollback(history: unknown[], atIndex: number, reference: string) {
+  const result = evaluate({ ...fixture(), history });
+  const fault = { atIndex, reason: 'WALL_CLOCK_ROLLBACK' };
+  expect(result).toMatchObject({ ...boundary, status: 'REFUSED', reason: 'CLOCK_FAULT', actionIndex: atIndex, anchorDigest: null });
+  expect(result.clock?.fault).toEqual(fault);
+  const decisions = result.clock?.decisions;
+  expect(decisions).toHaveLength(history.length);
+  expect(decisions?.[atIndex]).toMatchObject({ index: atIndex, kind: 'CLOCK_SAMPLE', outcome: 'CLOCK_FAULT',
+    reason: fault.reason, fault, eventId: null, originalEventId: null });
+  expect(decisions?.at(-1)).toEqual({ index: history.length - 1, kind: 'DETERMINISTIC_AUDIT', role: null,
+    eventId: null, originalEventId: reference, outcome: 'CLOCK_FAULT', reason: 'STICKY_CLOCK_FAULT',
+    clock: null, stage: null, continuity: [], fault });
+  return decisions;
+}
+it('F6: retains rollback at 7 through unbound EOF and event-1 audit', () => {
+  const f = fixture();
+  const late = { ...f.events[1], actionIndex: 8, eventId: 'late-request', observationId: 'observation-late-request' };
+  const decisions = assertRollback([...f.history, sample(-1), original(late, 8), audit('event-1')], 7, 'event-1');
+  expect(decisions?.[6].outcome).toBe('OFFLINE_TIMING_ELIGIBLE');
+  expect(decisions?.[8]).toEqual({ index: 8, kind: 'EVENT', role: 'DECODED_EOF', eventId: 'late-request',
+    originalEventId: null, outcome: 'CLOCK_FAULT', reason: 'STICKY_CLOCK_FAULT', clock: null, stage: null,
+    continuity: [], fault: { atIndex: 7, reason: 'WALL_CLOCK_ROLLBACK' } });
+});
+it('F6 control A: duplicate initial submission before rollback', () => {
+  const f = fixture();
+  const late = { ...f.events[0], eventId: 'late', actionIndex: 7, observationId: 'observation-late' };
+  const decisions = assertRollback([...f.history.slice(0, 2), original(late, 0), sample(-1), audit('late')], 3, 'late');
+  expect(decisions?.[2]).toMatchObject({ index: 2, eventId: 'late', outcome: 'OFFLINE_TIMING_REJECTED',
+    reason: 'INITIAL_DISPATCH_ALREADY_SUBMITTED', fault: null });
+});
+for (const reference of ['late', 'event-2']) it(`F6 control ${reference === 'late' ? 'B preserved' : 'C actual'}: cutoff then rollback then ${reference} audit`, () => {
+  const late = binding('REQUEST_SEND', 2, body, identity);
+  const history = [...fixture().history.slice(0, 2), original(late, windowUs + 1), sample(-1), audit(reference)];
+  const decisions = assertRollback(history, 3, reference);
+  expect(decisions?.[2]).toMatchObject({ index: 2, eventId: 'event-2', outcome: 'OFFLINE_TIMING_REJECTED',
+    reason: 'AT_OR_AFTER_SCIENTIFIC_CUTOFF', fault: null });
+});
