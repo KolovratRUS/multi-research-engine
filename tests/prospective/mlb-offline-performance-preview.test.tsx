@@ -180,3 +180,15 @@ describe('synthetic MLB offline performance preview', () => {
     }
   });
 });
+
+it('identifies the synthetic dashboard and its disclaimer together for assistive technology', () => {
+  render(<MLBOfflinePerformancePage />);
+  const dashboard = screen.getByRole('article', { name: 'Synthetic performance preview' });
+
+  expect(dashboard).toHaveAccessibleDescription(
+    'Fictional fixtures only. Not recorded results or evidence of model performance.',
+  );
+  for (const name of regionNames) {
+    expect(within(dashboard).getByRole('region', { name })).toBeVisible();
+  }
+});
